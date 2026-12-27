@@ -1,0 +1,108 @@
+// Phase-0 Executable Seed & NIKOS Formal Soundness Harness for 7-Repo Rendering Integration (npkvulkan + npkrender-fb + npkrender-gui + foundations).
+mod:npkrender_integration_seed;
+
+pub fixed uint32:PSO_CACHE_MAGIC_NPK = 1313885008u32; // "NPKP" = 0x4E504B50
+pub fixed int64:GLYPH_ENC_SLUG_GPU   = 1i64;
+pub fixed int64:GLYPH_ENC_ATLAS_LCD  = 2i64;
+pub fixed int64:GLYPH_ENC_ATLAS_R8   = 3i64;
+pub fixed int64:GLYPH_ENC_COLOR_BGRA = 4i64;
+
+// 1. Negotiates exact glyph pipeline (`Slug 2026 GPU curves` vs `5-tap FIR LCD` vs `ftgrays R8Unorm` vs `COLRv1 Bgra8Premul`)
+// across `npkvulkan` and `npkrender-fb` capabilities without re-shaping!
+pub func:select_glyph_encoding = int64(bool:is_color_glyph, int64:ppem_q6, bool:caps_slug_gpu, bool:caps_dual_src_lcd, bool:has_non_axis_transform) pure never fails {
+    if (is_color_glyph) {
+        pass 4i64;
+    }
+    // Transformed/rotated/zoomed text or >18px (`18 * 64 = 1152 Q26.6`) uses resolution-independent Slug 2026 curves on GPU!
+    if (caps_slug_gpu && (has_non_axis_transform || (ppem_q6 > 1152i64))) {
+        pass 1i64;
+    }
+    // Small horizontal UI/code text (`<= 18px`) uses 4-phase quarter-pixel LCD subpixel atlas when supported, else linear R8Unorm.
+    if ((!has_non_axis_transform) && caps_dual_src_lcd && (ppem_q6 <= 1152i64)) {
+        pass 2i64;
+    }
+    pass 3i64;
+};
+
+// 2. Validates `npkcompress`-framed `VkPipelineCache` disk header BEFORE forwarding any byte across `NPKDRV03` into `libvulkan.so.1`.
+pub func:validate_pso_cache_header = bool(uint32:magic, uint32:vendor_id, uint32:device_id, uint32:live_vendor_id, uint32:live_device_id, uint64:stored_xxh64, uint64:computed_xxh64, int64:uncompressed_len) pure never fails {
+    if (magic != 1313885008u32) { pass false; }
+    // The cache must come from the device in use. Do not test for zero: lavapipe reports vendor 0x10005, device 0.
+    if ((vendor_id != live_vendor_id) || (device_id != live_device_id)) { pass false; }
+    if (stored_xxh64 != computed_xxh64) { pass false; }
+    if ((uncompressed_len < 32i64) || (uncompressed_len > 67108864i64)) { pass false; }
+    pass true;
+};
+
+// 3. Cross-Backend (`npkvulkan` Lavapipe <-> `npkrender-fb` SIMD) Per-Pixel Analytical Channel Parity Gate (`max_diff <= tol`).
+pub func:pixel_bgra_within_tol = bool(uint32:vk_bgra, uint32:fb_bgra, int64:max_tol) pure never fails {
+    int64:tol = is (max_tol < 0i64) : 0i64 : (is (max_tol > 255i64) : 255i64 : max_tol);
+    int64:vb = (vk_bgra & 255u32) => int64;
+    int64:vg = ((vk_bgra >> 8u32) & 255u32) => int64;
+    int64:vr = ((vk_bgra >> 16u32) & 255u32) => int64;
+    int64:va = ((vk_bgra >> 24u32) & 255u32) => int64;
+
+    int64:fb_b = (fb_bgra & 255u32) => int64;
+    int64:fb_g = ((fb_bgra >> 8u32) & 255u32) => int64;
+    int64:fb_r = ((fb_bgra >> 16u32) & 255u32) => int64;
+    int64:fb_a = ((fb_bgra >> 24u32) & 255u32) => int64;
+
+    int64:db = is (vb >= fb_b) : (vb - fb_b) : (fb_b - vb);
+    int64:dg = is (vg >= fb_g) : (vg - fb_g) : (fb_g - vg);
+    int64:dr = is (vr >= fb_r) : (vr - fb_r) : (fb_r - vr);
+    int64:da = is (va >= fb_a) : (va - fb_a) : (fb_a - va);
+
+    if (db > tol) { pass false; }
+    if (dg > tol) { pass false; }
+    if (dr > tol) { pass false; }
+    if (da > tol) { pass false; }
+    pass true;
+};
+
+pub func:nikos_proof_harness = int32() never fails {
+    // 1. 24px (`1536 Q26.6`) heading on Vulkan picks Slug GPU (`1`), on FB picks R8Unorm (`3`); 13px (`832 Q26.6`) code picks LCD (`2`)
+    if ((raw select_glyph_encoding(false, 1536i64, true, true, false)) != 1i64) { pass 1i32; }
+    if ((raw select_glyph_encoding(false, 1536i64, false, true, false)) != 3i64) { pass 2i32; }
+    if ((raw select_glyph_encoding(false, 832i64, true, true, false)) != 2i64) { pass 3i32; }
+    if ((raw select_glyph_encoding(true, 832i64, true, true, false)) != 4i64) { pass 4i32; }
+
+    // 2. PSO cache framing accepts matching XXH64 and rejects 1-bit XXH64 mismatch
+    if (!(raw validate_pso_cache_header(1313885008u32, 4098u32, 29440u32, 4098u32, 29440u32, 99991u64, 99991u64, 4096i64))) { pass 5i32; }
+    // lavapipe (0x10005, 0) is accepted for itself and refused on another device
+    if (!(raw validate_pso_cache_header(1313885008u32, 65541u32, 0u32, 65541u32, 0u32, 99991u64, 99991u64, 4096i64))) { pass 9i32; }
+    if (raw validate_pso_cache_header(1313885008u32, 65541u32, 0u32, 4098u32, 29440u32, 99991u64, 99991u64, 4096i64)) { pass 10i32; }
+    if (raw validate_pso_cache_header(1313885008u32, 4098u32, 29440u32, 4098u32, 29440u32, 99991u64, 99990u64, 4096i64)) { pass 6i32; }
+
+    // 3. Analytical parity gate (`tol = 2`): diff of 1 passes, diff of 3 fails
+    if (!(raw pixel_bgra_within_tol(4286611584u32, 4286677377u32, 2i64))) { pass 7i32; }
+    if (raw pixel_bgra_within_tol(4286611584u32, 4286611588u32, 2i64)) { pass 8i32; }
+
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 2i32; }
+    exit (raw nikos_proof_harness());
+};
+
+// Exit codes: nitpick-libs/PLAYBOOK.md section 3 (DriverLeak = 103 is this stack's own; the PLAYBOOK assigns none).
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

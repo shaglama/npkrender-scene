@@ -1,0 +1,180 @@
+// Phase-0 Executable Seed & NIKOS Formal Soundness Harness for npkrender-gui & npkgui (shaglama/npkrender-gui & shaglama/npkgui).
+mod:npkrender_gui_seed;
+
+pub fixed int64:BACKEND_VULKAN      = 1i64;
+pub fixed int64:BACKEND_FRAMEBUFFER = 2i64;
+pub fixed int64:MAX_VK_FAULT_BUDGET = 3i64;
+
+// 1. Seam-Free Fractional HiDPI Edge Snapper (`wp_fractional_scale_v1` `scale_120`, e.g. 120 = 1.0x, 150 = 1.25x, 180 = 1.5x).
+// Snaps `start_px` and `end_px` independently from logical `Q26.6` coordinates (`1 px = 64 Q26.6`, `64 * 120 = 7680`),
+// guaranteeing `tile_a.end_px == tile_b.start_px` with ZERO 1-pixel seams!
+#[derive(Copy)]
+pub struct:PhysSpanPx = {
+    int64:start_px;
+    int64:end_px;
+    int64:size_px;
+};
+
+pub func:snap_physical_span_120 = PhysSpanPx(int64:pos_log_q6, int64:len_log_q6, int64:scale_120) pure never fails {
+    int64:sc = is (scale_120 < 60i64) : 60i64 : (is (scale_120 > 480i64) : 480i64 : scale_120);
+    // Negative positions are real (partly scrolled-off tiles): keep them, and floor instead of truncating towards zero.
+    int64:p0 = is (pos_log_q6 < (0i64 - 104857600i64)) : (0i64 - 104857600i64) : (is (pos_log_q6 > 104857600i64) : 104857600i64 : pos_log_q6);
+    int64:ln = is (len_log_q6 < 0i64) : 0i64 : (is (len_log_q6 > 104857600i64) : 104857600i64 : len_log_q6);
+    int64:p1 = p0 + ln;
+    int64:s_num = (p0 * sc) + 3840i64;
+    int64:e_num = (p1 * sc) + 3840i64;
+    int64:s_px = is (s_num < 0i64) : (0i64 - ((7679i64 - s_num) / 7680i64)) : (s_num / 7680i64);
+    int64:e_px = is (e_num < 0i64) : (0i64 - ((7679i64 - e_num) / 7680i64)) : (e_num / 7680i64);
+    int64:sz = is (e_px > s_px) : (e_px - s_px) : 0i64;
+    pass PhysSpanPx{ start_px: s_px, end_px: e_px, size_px: sz };
+};
+
+// 2. `npkrender-gui` Atomic `Vulkan -> Framebuffer` Hot-Failover & Circuit-Breaker Supervisor (`D-149` fault isolation!).
+#[derive(Copy)]
+pub struct:BackendSupervisor = {
+    int64:active_backend;
+    int64:backend_epoch;
+    int64:vk_fault_count;
+    bool:circuit_locked_fb;
+    bool:force_full_damage;
+};
+
+pub func:on_vulkan_driver_fault = BackendSupervisor(BackendSupervisor:st) pure never fails {
+    int64:prev_ep = is (st.backend_epoch < 0i64) : 0i64 : (is (st.backend_epoch > 1000000000i64) : 1000000000i64 : st.backend_epoch);
+    int64:prev_fc = is (st.vk_fault_count < 0i64) : 0i64 : (is (st.vk_fault_count > 1000i64) : 1000i64 : st.vk_fault_count);
+    int64:next_fc = prev_fc + 1i64;
+    bool:tripped = (next_fc >= 3i64) || st.circuit_locked_fb;
+    pass BackendSupervisor{
+        active_backend: 2i64,
+        backend_epoch: prev_ep + 1i64,
+        vk_fault_count: next_fc,
+        circuit_locked_fb: tripped,
+        force_full_damage: true
+    };
+};
+
+// 3. Rounded-Rect Interior/AA Split Classifier (Zed GPUI Nov 2026 PR #66811 optimization: front-to-back opaque interior + AA border ring).
+#[derive(Copy)]
+pub struct:RRectSplitQ6 = {
+    bool:has_opaque_core;
+    int64:core_x0_q6;
+    int64:core_y0_q6;
+    int64:core_x1_q6;
+    int64:core_y1_q6;
+};
+
+pub func:compute_opaque_rrect_core_q6 = RRectSplitQ6(int64:x0_q6, int64:y0_q6, int64:x1_q6, int64:y1_q6, int64:max_radius_q6, uint8:alpha) pure never fails {
+    if (alpha < 255u8) {
+        pass RRectSplitQ6{ has_opaque_core: false, core_x0_q6: 0i64, core_y0_q6: 0i64, core_x1_q6: 0i64, core_y1_q6: 0i64 };
+    }
+    int64:lx0 = is (x0_q6 < (0i64 - 16777216i64)) : (0i64 - 16777216i64) : (is (x0_q6 > 16777216i64) : 16777216i64 : x0_q6);
+    int64:ly0 = is (y0_q6 < (0i64 - 16777216i64)) : (0i64 - 16777216i64) : (is (y0_q6 > 16777216i64) : 16777216i64 : y0_q6);
+    int64:lx1 = is (x1_q6 < lx0) : lx0 : (is (x1_q6 > 16777216i64) : 16777216i64 : x1_q6);
+    int64:ly1 = is (y1_q6 < ly0) : ly0 : (is (y1_q6 > 16777216i64) : 16777216i64 : y1_q6);
+    int64:rad = is (max_radius_q6 < 0i64) : 0i64 : (is (max_radius_q6 > 1048576i64) : 1048576i64 : max_radius_q6);
+    // Inset by `rad + 1px` (64 Q26.6) so the core is strictly 100% opaque outside the AA fringe!
+    int64:inset = rad + 64i64;
+    int64:cx0 = lx0 + inset;
+    int64:cy0 = ly0 + inset;
+    int64:cx1 = lx1 - inset;
+    int64:cy1 = ly1 - inset;
+    if ((cx1 <= cx0) || (cy1 <= cy0)) {
+        pass RRectSplitQ6{ has_opaque_core: false, core_x0_q6: 0i64, core_y0_q6: 0i64, core_x1_q6: 0i64, core_y1_q6: 0i64 };
+    }
+    pass RRectSplitQ6{ has_opaque_core: true, core_x0_q6: cx0, core_y0_q6: cy0, core_x1_q6: cx1, core_y1_q6: cy1 };
+};
+
+// 4. Deterministic Zero-Float `Q26.6` Flexbox 2-Child Free-Space Distributor + 2-Pass Scrollbar Hysteresis Solver.
+#[derive(Copy)]
+pub struct:FlexPairQ6 = {
+    int64:w0_q6;
+    int64:w1_q6;
+};
+
+pub func:solve_flex_row_2_q6 = FlexPairQ6(int64:avail_w_q6, int64:base0_q6, int64:grow0, int64:base1_q6, int64:grow1) pure never fails {
+    int64:av = is (avail_w_q6 < 0i64) : 0i64 : (is (avail_w_q6 > 16777216i64) : 16777216i64 : avail_w_q6);
+    int64:b0 = is (base0_q6 < 0i64) : 0i64 : (is (base0_q6 > 8388608i64) : 8388608i64 : base0_q6);
+    int64:b1 = is (base1_q6 < 0i64) : 0i64 : (is (base1_q6 > 8388608i64) : 8388608i64 : base1_q6);
+    int64:g0 = is (grow0 < 0i64) : 0i64 : (is (grow0 > 1024i64) : 1024i64 : grow0);
+    int64:g1 = is (grow1 < 0i64) : 0i64 : (is (grow1 > 1024i64) : 1024i64 : grow1);
+    int64:sum_base = b0 + b1;
+    int64:sum_grow = g0 + g1;
+    if (av <= sum_base) {
+        pass FlexPairQ6{ w0_q6: b0, w1_q6: b1 };
+    }
+    if (sum_grow <= 0i64) {
+        pass FlexPairQ6{ w0_q6: b0, w1_q6: b1 };
+    }
+    int64:free_q6 = av - sum_base;
+    int64:add0 = (free_q6 * g0) / sum_grow;
+    // Remainder goes deterministically to child 1 so `w0 + w1 == avail_w_q6` identically!
+    int64:add1 = free_q6 - add0;
+    pass FlexPairQ6{ w0_q6: b0 + add0, w1_q6: b1 + add1 };
+};
+
+// The full-width measurement decides alone, once: if content fits without a scrollbar none is opened, even though the narrower
+// wrap would overflow (re-testing after narrowing is what oscillates). The second pass only lays out again at the narrow width.
+pub func:resolve_scrollbar_visible = bool(int64:content_h_wide_q6, int64:viewport_h_q6) pure never fails {
+    pass (content_h_wide_q6 > viewport_h_q6);
+};
+
+pub func:nikos_proof_harness = int32() never fails {
+    // 1. At 1.25x (`scale_120 = 150`), two adjacent 33px (`2112 Q26.6`) buttons at `0` and `2112` share exact edge `41px` with 0 seam!
+    PhysSpanPx:btn0 = raw snap_physical_span_120(0i64, 2112i64, 150i64);
+    PhysSpanPx:btn1 = raw snap_physical_span_120(2112i64, 2112i64, 150i64);
+    if (btn0.end_px != btn1.start_px) { pass 1i32; }
+    if ((btn0.size_px + btn1.size_px) != btn1.end_px) { pass 2i32; }
+    // A 200px tile starting at -100px ends at 100px, exactly where its neighbour starts
+    PhysSpanPx:off0 = raw snap_physical_span_120(0i64 - 6400i64, 12800i64, 120i64);
+    PhysSpanPx:off1 = raw snap_physical_span_120(6400i64, 12800i64, 120i64);
+    if ((off0.start_px != (0i64 - 100i64)) || (off0.end_px != off1.start_px)) { pass 9i32; }
+
+    // 2. Vulkan `EDriverFault` failover swaps to Framebuffer (`2`), forces full-viewport damage, and trips breaker on 3rd fault
+    BackendSupervisor:s0 = BackendSupervisor{ active_backend: 1i64, backend_epoch: 1i64, vk_fault_count: 0i64, circuit_locked_fb: false, force_full_damage: false };
+    BackendSupervisor:s1 = raw on_vulkan_driver_fault(s0);
+    if ((s1.active_backend != 2i64) || (!s1.force_full_damage) || s1.circuit_locked_fb) { pass 3i32; }
+    BackendSupervisor:s2 = raw on_vulkan_driver_fault(s1);
+    BackendSupervisor:s3 = raw on_vulkan_driver_fault(s2);
+    if (!s3.circuit_locked_fb) { pass 4i32; }
+
+    // 3. Opaque 200x100px (`12800x6400 Q26.6`) rounded rect with 8px (`512 Q26.6`) radius splits off inner core (`inset = 576`)
+    RRectSplitQ6:rr = raw compute_opaque_rrect_core_q6(0i64, 0i64, 12800i64, 6400i64, 512i64, 255u8);
+    if ((!rr.has_opaque_core) || (rr.core_x0_q6 != 576i64) || (rr.core_x1_q6 != 12224i64)) { pass 5i32; }
+
+    // 4. Flexbox exact conservation: `avail = 1000`, `base = 100 + 100`, `grow = 1 : 2` -> `100 + 266 = 366` and `100 + 534 = 634`, sum == `1000`
+    FlexPairQ6:fp = raw solve_flex_row_2_q6(1000i64, 100i64, 1i64, 100i64, 2i64);
+    if (((fp.w0_q6 + fp.w1_q6) != 1000i64) || (fp.w0_q6 != 366i64) || (fp.w1_q6 != 634i64)) { pass 6i32; }
+
+    // 5. Scrollbar hysteresis termination when wide content fits (`500 <= 500`), whatever the narrow wrap would measure
+    if (raw resolve_scrollbar_visible(500i64, 500i64)) { pass 7i32; }
+    if (!(raw resolve_scrollbar_visible(501i64, 500i64))) { pass 8i32; }
+
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 2i32; }
+    exit (raw nikos_proof_harness());
+};
+
+// Exit codes: nitpick-libs/PLAYBOOK.md section 3 (DriverLeak = 103 is this stack's own; the PLAYBOOK assigns none).
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

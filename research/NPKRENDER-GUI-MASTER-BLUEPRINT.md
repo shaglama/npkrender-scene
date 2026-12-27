@@ -3,7 +3,7 @@ Date: 2026-12-27
 Project: `npkrender-gui` (Unified Backend-Agnostic 2D GUI Rendering Wrapper & Live `D-149` Failover Engine in Nitpick)
 Target Repository: `https://github.com/shaglama/npkrender-gui` (initial commit `c3dab1eb6b59f70cea3b9003b92f18dfb9e5fe73`, `Apache-2.0`)
 Wrapped Rendering Backends: `npkvulkan` (`8c9b515`, primary GPU backend), `npkrender-fb` (`c6fadab`, zero-C SIMD software & direct-scanout backend), plus future `RenderBackend` trait slots (`npkmetal`, `npkd3d12`, `npkwgpu`/`npkopengl`)
-Foundation Dependencies: `npkimg` (`91ed846`), `npktext-shape` (`c7bd6c3`), `npkcompress` (`e934f11`)
+Foundation Dependencies: `npkimg` (`91ed846`), `npktext-shape` (`c7bd6c3`), `npkcompress` (`e934f11`), `npksvg` (`2afffbb`, `CompiledSvgAsset` in the `AssetLedger`), `npkshader` (`d73e5f1`)
 Mandate: `safety > correctness > performance > all else` (`100% --extra-picky=no-wildx`, pointer-free flat `SceneIR`, R-tree `BoundsTree` batching, Slug 2026 / `hb-gpu` GPU curves + `ftgrays` SIMD CPU parity, `< 1`-frame live `Vulkan -> Framebuffer` hot failover, Z3/`npkprove` + NIKOS `SAFE`)
 
 # `npkrender-gui` Master Architecture & Parallel Implementation Blueprint
@@ -26,10 +26,10 @@ Mandate: `safety > correctness > performance > all else` (`100% --extra-picky=no
 | 2025–2026 Industry Lesson | Empirical Evidence | How `npkrender-gui` Implements It |
 | :--- | :--- | :--- |
 | **1. Hybrid CPU Prep + Standard Vertex/Fragment Beats Compute-Only UI** | Linebender moved compute-only Vello (`0.8.0`) to `vello_research` in Oct 2026 (`vello_gpu` + `vello_cpu` Sparse Strips won) due to mobile Adreno/Mali workgroup bugs and transient buffer exhaustion ([vello_cpu](https://lib.rs/crates/vello_cpu)). | `npkrender-gui` pre-bins/sorts on CPU and drives pure Dynamic Rendering vertex+fragment instanced pipelines on `npkvulkan` and `16 x 16` SIMD tiles on `npkrender-fb`. |
-| **2. R-Tree `BoundsTree` + Opaque Rounded-Rect Core Splitting** | Zed `gpui`'s Nov 2026 PR stack (`#66806–#67223`) cut draw batches `20 -> 4` via primitive-aware R-tree ordering and cut GPU time **47–70%** by splitting opaque rounded rects into a depth-writing interior `OpaqueRect` + thin AA border ring ([Zed Nov 2026](https://zed.dev/blog/this-month-in-gpui-2026-11)). | `compute_opaque_rrect_core_q6` automatically splits any `alpha == 255` `RoundedQuad` wider than `2 * (r_max + 1px)` into a front-to-back depth/occlusion-culling `OpaqueRect` plus an AA ring! |
+| **2. R-Tree `BoundsTree` + Opaque Rounded-Rect Core Splitting** | Zed `gpui`'s Nov 2026 PR stack (`#66806–#67223`) cut draw batches `20 -> 4` via primitive-aware R-tree ordering and cut GPU time **47–70%** by splitting opaque rounded rects into a depth-writing interior `OpaqueRect` + thin AA border ring ([Zed Nov 2026](https://zed.dev/blog/this-month-in-gpui-2026-11)). | `compute_opaque_rrect_core_q6` automatically splits any `alpha == 255` `RoundedQuad` with a solid opaque fill (never a gradient or a translucent stop) and wider than `2 * (max(r_max, widest border) + 1px)` into a front-to-back depth/occlusion-culling `OpaqueRect` plus an AA ring! |
 | **3. Public-Domain Slug 2026 / `hb-gpu` On-GPU Curves + Epoch-Pinned CPU Atlas** | US Patent `10,373,352 B1` entered the public domain in March 2026 ([Hackaday](https://hackaday.com/2026/03/20/slug-algorithm-for-on-gpu-rendering-of-fonts-with-bezier-curves-now-in-public-domain/)); HarfBuzz `14.x` `hb-gpu` proved resolution-independent zoom/transform text (`Draw` + `Paint` with runtime `fg_color` uniform) while Zed cut vector path time `19.7 ms -> 3.8 ms`. | `npkrender-gui` negotiates `GlyphEncoding` via `BackendCaps`: `npkvulkan` uses **Slug 2026** curve/band blobs for scalable vector glyphs & paths (plus cached `R8Unorm`/LCD small-px fast path), while `npkrender-fb` uses epoch-pinned (`slot_epoch + 1 < curr_epoch`) `ftgrays` + `COLRv1` shelf atlases. |
 | **4. Seam-Free Fractional HiDPI Edge Snapping (`scale_120`)** | Wayland `wp_fractional_scale_v1` (`scale / 120`, e.g., `150 = 1.25x`, `180 = 1.5x`) causes 1-pixel seams and blurry borders when logical positions and widths are rounded independently ([Fractional Scale v1](https://wayland.app/protocols/fractional-scale-v1)). | `snap_physical_span_120` maps logical `Q26.6` `[pos, pos + len]` to physical edges `start_px = round(pos * scale_120 / 7680)` and `end_px = round((pos + len) * scale_120 / 7680)`—guaranteeing `tile_a.end_px == tile_b.start_px` identically! |
-| **5. Time-Parameterized Transforms (`TimedTransform`)** | Rebuilding a 5,000-primitive IDE scene every frame just to spin a progress indicator burned 21% CPU in `gpui` until `TimedTransformation` dropped it to 6% ([Zed Nov 2026](https://zed.dev/blog/this-month-in-gpui-2026-11)). | `SceneIR` supports `TimedTransformId` slots evaluated at submit time (`t_ns`), letting animated spinners, carets, and smooth-scroll offsets update in `O(1)` without rebuilding `SceneIR`! |
+| **5. Time-Parameterized Transforms (`TimedTransform`)** | Rebuilding the scene every frame to animate `200` SVGs burned 21% CPU in `gpui` until `TimedTransformation` dropped it to 6% ([Zed Nov 2026](https://zed.dev/blog/this-month-in-gpui-2026-11)). | `SceneIR` supports `TimedTransformId` slots evaluated at submit time (`t_ns`), letting animated spinners, carets, and smooth-scroll offsets update in `O(1)` without rebuilding `SceneIR`! |
 
 ---
 
@@ -48,7 +48,7 @@ Every frame built by `npkgui` (or standalone callers) encodes into a flat, conti
 7. **`ImageQuad`** (`image_id`, `dst_bounds_q6`, `uv_rect_q16`, `radii_q6[4]`, `filter: Nearest | Bilinear | Mitchell`, `tint_premul`): Renders decoded `npkimg` textures/icons/9-slices with optional rounded-corner SDF clipping.
 8. **`PushClip` / `PopClip` & `PushLayer` / `PopLayer`**: Pre-intersected axis-aligned `RectPx` scissor stack (computed on CPU during `SceneIR` finalize so backends never rely on non-portable hardware `gl_ClipDistance`!) plus optional rounded/path alpha mask, layer `opacity_u8`, Porter-Duff blend mode, and `BackdropBlur(sigma_q6)`.
 9. **`TimedTransform`** (`slot_id`, `kind: Translate | RotateOrigin | OpacityPulse`, `period_ns`, `phase_ns`, `amp_q6`): Evaluated at `render_frame(now_ns)` without mutating `SceneIR`.
-10. **`ExternalSurface`** (`ext_surface_id`, `dst_bounds_q6`, `opaque: bool`): Compositing hook for future `npkvideo` (`DMA-BUF` hardware video frames), `npk3d` offscreen viewports, or `npkterm` GPU surfaces.
+10. **`ExternalSurface`** (`ext_surface_id`, `dst_bounds_q6`, `opaque: bool`): Compositing hook for `npkvideo` (`DMA-BUF` hardware video frames), `npk3d` offscreen viewports, or `npkterm` GPU surfaces.
 
 ### 3.2 Live `Vulkan -> Framebuffer` Hot-Failover Protocol (`PORT-RGUI-08`)
 
@@ -65,7 +65,7 @@ Every frame built by `npkgui` (or standalone callers) encodes into a flat, conti
 
 1. **Authoritative CPU `AssetLedger`**: Whenever `npkgui` registers an image (`npkimg` `ImageBuffer` or compressed bytes) or font (`npktext-shape` `FontRef`), `npkrender-gui` assigns a backend-independent generation-counted `RenderImageId` / `RenderFontId` in `AssetLedger`, tracking `uploaded_backend_epoch: int64` per asset.
 2. **Fault Interception & Atomic Swap**: If `VulkanBackend::render_frame` returns `RenderErr.DriverFault`, `RenderErr.DriverDeadline`, or `RenderErr.DeviceLost`:
-   - `BackendSupervisor` reaps the poisoned `npkvk-driver` process (`nbridge::bridge_reap`), increments `backend_epoch` (`E -> E + 1`), increments `vk_fault_count`, and transitions `active_backend = BACKEND_FRAMEBUFFER` (tripping `circuit_locked_fb = true` permanently for the session once `vk_fault_count >= 3`).
+   - `BackendSupervisor` reaps the poisoned `npkvk-driver` process (`nbridge::bridge_reap`), increments `backend_epoch` (`E -> E + 1`), increments `vk_fault_count`, and transitions `active_backend = BACKEND_FRAMEBUFFER` (tripping `circuit_locked_fb = true` permanently for the session once `vk_fault_count >= 3`). While the breaker is open but not locked, the cooldown probe may respawn the driver and switch back to `VulkanBackend`; that switch increments `backend_epoch` as well, because a fresh driver process holds none of the ledger's assets.
    - `FramebufferBackend` attaches to the surface's shared-memory / KMS scanout transport (`wl_shm` on Wayland, `MIT-SHM` on X11, dumb-buffer KMS on TTY, or `HeadlessTarget`).
    - Any `AssetLedger` entry referenced by `RetainedScene` whose `uploaded_backend_epoch != E + 1` is lazily materialized into `npkrender-fb`'s shelf atlas on demand, `force_full_damage = true` marks the entire viewport dirty for frame `E + 1`, and `FramebufferBackend::render_frame` completes presentation **within the very same `render_frame` call**!
 
@@ -79,9 +79,10 @@ Aligning directly with `research/`, `roadmap/`, and `src/` in `shaglama/npkrende
 npkrender-gui/
 ├── LICENSE                                  # Existing Apache-2.0 (commit c3dab1e)
 ├── README.md                                # Unified renderer API, backend matrix & hot-failover architecture
-├── nitpick.toml                             # Dependencies: npkvulkan, npkrender-fb, npkimg, npktext-shape, npkcompress
+├── nitpick.toml                             # Dependencies: npkvulkan, npkrender-fb, npkimg, npktext-shape, npksvg, npkshader, npkcompress
 ├── research/
-│   └── NPKRENDER-GUI-MASTER-BLUEPRINT.md    # This master blueprint
+│   ├── NPKRENDER-GUI-MASTER-BLUEPRINT.md    # This master blueprint
+│   └── NPKRENDER-INTEGRATION-BLUEPRINT.md   # 7-repository rendering integration blueprint (WP-RINT-*)
 ├── roadmap/
 │   └── MILESTONES.md                        # Track A..F parallel execution checklist & parity tolerances
 ├── scripts/
@@ -97,34 +98,45 @@ npkrender-gui/
 │   │   └── bounds_rtree.npk                 # PORT-RGUI-04: R-tree BoundsTree spatial overlap & primitive-kind batcher (collapsing 20+ widget layers into 4-6 instanced GPU batches + front-to-back opaque list)
 │   ├── assets/
 │   │   ├── asset_ledger.npk                 # PORT-RGUI-05: Authoritative backend-independent Image & Font ledger (epoch-tracked lazy upload, npkimg mip/linear resampler hook, LRU byte budget)
+│   │   ├── svg_icon_path.npk                # WP-RGUI-08: Path-command icon cache -> Slug curve blobs or 4xN sparse-strip spans
 │   │   └── glyph_bridge.npk                 # PORT-RGUI-06: Dual-mode glyph compiler: Slug 2026 RGBA16I curve + RG16UI band encoder (for GPU backends) AND ftgrays Q26.6 / 5-tap LCD / COLRv1 shelf packer (for FB/small-px)
 │   ├── traits/
 │   │   ├── render_backend.npk               # PORT-RGUI-07: Frozen RenderBackend trait (capabilities, attach_surface, resize, sync_assets, render_frame, readback_bgra8, shutdown)
 │   │   └── future_slots.npk                 # PORT-RGUI-07: Compile-time stub adapters & capability contracts for future MetalBackend (npkmetal), D3d12Backend (npkd3d12), and WebGpuGlBackend
 │   ├── adapters/
 │   │   ├── vulkan_backend.npk               # PORT-RGUI-08: VulkanBackend implementing RenderBackend over npkvulkan (Dynamic Rendering uber-batches, depth-culled OpaqueRects, Slug 2026 + SDF PSOs, timeline uploads)
+│   │   ├── vulkan_instancing.npk            # WP-RGUI-09: scalarBlockLayout GPU instance buffers streamed into FrameUploadRing
+│   │   ├── fb_lowering.npk                  # WP-RGUI-11: SceneIR + TimedTransform(now_ns) -> FbPrimCmd lowering pass
 │   │   └── fb_backend.npk                   # PORT-RGUI-09: FramebufferBackend implementing RenderBackend over npkrender-fb (SceneIR -> FbPrimCmd lowering, buffer_age DirtyRegion forwarding, wl_shm/MIT-SHM/DRM/headless)
 │   ├── supervisor/
 │   │   └── failover_engine.npk              # PORT-RGUI-10: BackendSupervisor state machine (on_vulkan_driver_fault, circuit breaker N=3, RetainedScene replay, live surface transport downgrade, telemetry hook)
 │   └── api/
 │       ├── gui_renderer.npk                 # PORT-RGUI-11: Top-level GuiRenderer facade consumed by npkgui (init_with_policy, register_font, register_image, render_scene, force_backend_switch, capture_screenshot_png)
+│       ├── frame_pacing_stats.npk           # WP-RGUI-16: FrameStats collector & 240-frame ring for the profiler HUD
+│       ├── external_surface_mux.npk         # WP-RGUI-18: ExternalSurface compositor path (DMA-BUF / VkImage / mmap blit)
+│       ├── theme_lut_cache.npk              # WP-RGUI-19: Zero-re-encode dark<->light theme transition fast path
 │       └── golden_diff.npk                  # PORT-RGUI-12: Deterministic Bgra8Premul per-channel max-error, RMSE/PSNR, & diff-heatmap PNG generator (via npkimg + npkcompress)
 └── tests/
     ├── test_hidpi_edge_snap.npk             # Exhaustive scale_120 (100%..300%) adjacent widget & border 0-seam proof
     ├── test_rtree_batching.npk              # Verifies draw-order preservation under overlapping transparent primitives while collapsing non-overlapping primitives into <= 5 batches
     ├── test_vk_fb_parity.npk                # 16-scene differential parity test between VulkanBackend (lavapipe) and FramebufferBackend (max_diff <= 2, PSNR >= 48 dB)
+    ├── test_no_vulkan_graceful_boot.npk     # Boots directly on FramebufferBackend when no Vulkan ICD is usable
+    ├── test_timed_transform_idle.npk        # 60 animated frames with 0 SceneBuilder re-allocations
+    ├── test_atlas_thrash_pinning.npk        # 6,000 distinct glyphs in one frame without evicting active-frame glyphs
+    ├── test_window_alpha_caps.npk           # Transparent popup/window alpha negotiation & opaque fallback
+    ├── bench_ide_workspace_scene.npk        # 2560x1440 IDE scene: draw-batch count & CPU batching time
     └── test_live_hot_failover.npk           # Kills npkvk-driver mid-frame (frame 17 of 60) -> verifies frame 17 renders cleanly via FramebufferBackend with 0 dropped frames or lost assets!
 ```
 
 | Port ID | Module Path | Exported Contracts | Consumers |
 | :--- | :--- | :--- | :--- |
 | **`PORT-RGUI-01`** | `src/contracts/ids_caps.npk` | `RenderImageId`, `RenderFontId`, `BackendKind`, `BackendCaps`, `NativeSurfaceHandle`, `PhysSpanPx`, `snap_physical_span_120` | All `npkrender-gui` modules & `npkgui` |
-| **`PORT-RGUI-02`** | `src/contracts/scene_ir.npk` | `SceneIR`, `SceneCmd`, `PaintSpec`, `RRectSplitQ6`, `compute_opaque_rrect_core_q6`, `TimedTransform` | `PORT-RGUI-03..11`, `npkgui` |
+| **`PORT-RGUI-02`** | `src/contracts/scene_ir.npk` | `SceneIR`, `SceneCmd`, `PaintSpec`, `RRectSplitQ6`, `compute_opaque_rrect_core_q6`, `TimedTransform`, `ExternalSurface` | `PORT-RGUI-03..11`, `npkgui` |
 | **`PORT-RGUI-03`** | `src/scene/scene_builder.npk` | `SceneBuilder`, `push_rect`, `push_rrect`, `push_shadow`, `push_glyph_run`, `push_path`, `push_image`, `push_clip`, `diff_scene_damage` | `npkgui` paint phase |
 | **`PORT-RGUI-04`** | `src/scene/bounds_rtree.npk` | `BoundsTree`, `BatchPlan`, `compile_draw_batches` | `PORT-RGUI-08`, `PORT-RGUI-09` |
 | **`PORT-RGUI-05`** | `src/assets/asset_ledger.npk` | `AssetLedger`, `ledger_add_image`, `ledger_add_font`, `ledger_mark_epoch_needed`, `ledger_evict_unused` | `PORT-RGUI-08..11` |
 | **`PORT-RGUI-06`** | `src/assets/glyph_bridge.npk` | `GlyphArtifact` (`SlugCurveBlob` \| `RasterMaskR8` \| `RasterLcdBgra` \| `RasterColorBgra`), `prepare_glyph_for_backend` | `PORT-RGUI-08`, `PORT-RGUI-09` |
-| **`PORT-RGUI-07`** | `src/traits/render_backend.npk`, `future_slots.npk` | `trait:RenderBackend`, `BackendPolicy` (`AutoPreferGpu`, `ForceVulkan`, `ForceFramebuffer`), future `MetalBackend`/`D3d12Backend` slot specs | `PORT-RGUI-08..11`, future GPU repos |
+| **`PORT-RGUI-07`** | `src/traits/render_backend.npk`, `src/traits/future_slots.npk` | `trait:RenderBackend`, `BackendPolicy` (`AutoPreferGpu`, `ForceVulkan`, `ForceFramebuffer`), future `MetalBackend`/`D3d12Backend` slot specs | `PORT-RGUI-08..11`, future GPU repos |
 | **`PORT-RGUI-08`** | `src/adapters/vulkan_backend.npk` | `VulkanBackend` (`impl RenderBackend` over `npkvulkan::PORT-VK-12`) | `PORT-RGUI-10`, `PORT-RGUI-11` |
 | **`PORT-RGUI-09`** | `src/adapters/fb_backend.npk` | `FramebufferBackend` (`impl RenderBackend` over `npkrender-fb::PORT-FB-11`) | `PORT-RGUI-10`, `PORT-RGUI-11` |
 | **`PORT-RGUI-10`** | `src/supervisor/failover_engine.npk` | `BackendSupervisor`, `on_vulkan_driver_fault`, `execute_with_failover`, `FailoverEvent` | `PORT-RGUI-11` |
@@ -141,7 +153,7 @@ After Phase 0 (`WP-RGUI-01..02`), **6 parallel worker seats (`Track A..F`)** exe
 | :--- | :---: | :--- | :--- | :--- | :--- |
 | **`WP-RGUI-01`** | **Phase 0** | `nitpick.toml`, `src/contracts/ids_caps.npk`, `src/contracts/scene_ir.npk` | Generation-counted asset IDs, `BackendKind` (`Vulkan`, `Framebuffer`, `Metal`, `D3d12`, `WebGpu`), `BackendCaps`, pointer-free `SceneIR`, `snap_physical_span_120`, `compute_opaque_rrect_core_q6`. | — | `AT-RGUI-01`, `AT-RGUI-02` |
 | **`WP-RGUI-02`** | **Phase 0** | `scripts/build.sh`, `scripts/verify_seed.sh`, `src/traits/render_backend.npk` | Frozen `trait:RenderBackend` signature + `--extra-picky=no-wildx` builder & Phase-0 NIKOS `SAFE` verification harness. | `WP-RGUI-01` | `AT-RGUI-03` |
-| **`WP-RGUI-03`** | **Track A** *(Scene & R-Tree)* | `src/scene/scene_builder.npk` | Arena-backed `SceneBuilder`: physical-pixel HiDPI edge snapping (`scale_120`), CPU pre-intersection of nested scissor clips, automatic opaque-core splitting for `RoundedQuad`, and structural command-hash diffing against previous `RetainedScene` to emit exact 16-rect `DirtyRegion`! | `WP-RGUI-01` | `AT-RGUI-04`, `AT-RGUI-05` |
+| **`WP-RGUI-03`** | **Track A** *(Scene & R-Tree)* | `src/scene/scene_builder.npk` | Arena-backed `SceneBuilder`: physical-pixel HiDPI edge snapping (`scale_120`), CPU pre-intersection of nested scissor clips, automatic opaque-core splitting for `RoundedQuad` (inset `max(largest radius, widest border)`, so the core never covers a border), and structural command-hash diffing against previous `RetainedScene` to emit exact 16-rect `DirtyRegion`! | `WP-RGUI-01` | `AT-RGUI-04`, `AT-RGUI-05` |
 | **`WP-RGUI-04`** | **Track A** *(Scene & R-Tree)* | `src/scene/bounds_rtree.npk` | Zed-style flat-array R-tree `BoundsTree`: assigns `draw_order` preserving painter's algorithm wherever bounding boxes overlap, while grouping non-overlapping primitives of identical pipeline kind into minimal instanced `BatchPlan` runs + front-to-back opaque list. | `WP-RGUI-01` | `AT-RGUI-06` |
 | **`WP-RGUI-05`** | **Track A** *(Scene & R-Tree)* | `tests/test_hidpi_edge_snap.npk`, `tests/test_rtree_batching.npk` | Exhaustive `scale_120` (`120, 150, 165, 180, 210, 240, 300`) 0-seam grid proofs + overlap-order soundness & batch-compression (`>= 4x` reduction on typical IDE scene) tests. | `WP-RGUI-03`, `WP-RGUI-04` | `AT-RGUI-02`, `AT-RGUI-06` |
 | **`WP-RGUI-06`** | **Track B** *(Asset & Glyph Bridge)* | `src/assets/asset_ledger.npk` | Authoritative CPU-side `AssetLedger`: stores `npkimg` decoded/compressed image payloads & `npktext-shape` font views with per-asset `uploaded_backend_epoch`, configurable RAM budget (`128 MiB` default), and zero-loss replay after backend epoch bumps. | `WP-RGUI-01` | `AT-RGUI-07` |
@@ -151,7 +163,7 @@ After Phase 0 (`WP-RGUI-01..02`), **6 parallel worker seats (`Track A..F`)** exe
 | **`WP-RGUI-10`** | **Track C** *(Vulkan Backend)* | `src/adapters/vulkan_backend.npk` | Full `VulkanBackend` (`impl RenderBackend` over `npkvulkan::PORT-VK-12`): compiles `BatchPlan` into a 2-pass Dynamic Rendering graph (Pass 1: front-to-back depth-writing `OpaqueRect`s; Pass 2: back-to-front depth-tested translucent SDF/shadow/Slug/sprite batches + optional dual-Kawase `BackdropBlur`), maps all `EDriver*` errors cleanly to `RenderErr`. | `WP-RGUI-04`, `WP-RGUI-07`, `WP-RGUI-09` | `AT-RGUI-11`, `AT-RGUI-12` |
 | **`WP-RGUI-11`** | **Track D** *(FB Backend)* | `src/adapters/fb_lowering.npk` | Lossless `SceneIR` + `TimedTransform(now_ns)` -> `npkrender-fb::FbPrimCmd` lowering pass (evaluating animated transforms, resolving `0xFFFF` `COLRv1` foreground tint, and mapping `RenderImageId` / `GlyphCacheKey` to `npkrender-fb` shelf coordinates). | `WP-RGUI-02` | `AT-RGUI-13` |
 | **`WP-RGUI-12`** | **Track D** *(FB Backend)* | `src/adapters/fb_backend.npk` | Full `FramebufferBackend` (`impl RenderBackend` over `npkrender-fb::PORT-FB-11`): forwards 16-rect `DirtyRegion` into `DamageRing` (`buffer_age` `1..3`), drives `SealedShmSwapPool` (`wl_shm` / `MIT-SHM`), `DrmKmsTarget`, `FbdevTarget`, or `HeadlessTarget`. | `WP-RGUI-04`, `WP-RGUI-07`, `WP-RGUI-11` | `AT-RGUI-14` |
-| **`WP-RGUI-13`** | **Track E** *(Supervisor & Slots)* | `src/supervisor/failover_engine.npk` | `BackendSupervisor` state machine: `AutoPreferGpu` probe at startup (falls back silently to `FramebufferBackend` if `libvulkan.so.1` or usable ICD is absent!), sub-frame `on_vulkan_driver_fault` hot swap, `RetainedScene` + `AssetLedger` epoch replay, `N = 3` fault circuit breaker, and optional background cooldown probe. | `WP-RGUI-02`, `WP-RGUI-06` | `AT-RGUI-15`, `AT-RGUI-16` |
+| **`WP-RGUI-13`** | **Track E** *(Supervisor & Slots)* | `src/supervisor/failover_engine.npk` | `BackendSupervisor` state machine: `AutoPreferGpu` probe at startup (falls back silently to `FramebufferBackend` if `libvulkan.so.1` or usable ICD is absent!), sub-frame `on_vulkan_driver_fault` hot swap, `RetainedScene` + `AssetLedger` epoch replay, `N = 3` fault circuit breaker, and background cooldown probe back to `VulkanBackend` (each switch in either direction bumps `backend_epoch`). | `WP-RGUI-02`, `WP-RGUI-06` | `AT-RGUI-15`, `AT-RGUI-16` |
 | **`WP-RGUI-14`** | **Track E** *(Supervisor & Slots)* | `src/traits/future_slots.npk` | Formal extension contracts & compile-checked stub descriptors for `MetalBackend` (`IOSurface` + `MTLHeap` TLSF), `D3d12Backend` (`DXGI_SWAP_EFFECT_FLIP_DISCARD` + `DirectComposition` alpha), and `WebGpuGlBackend` (validating that `RenderBackend` requires zero Vulkan-specific leakage!). | `WP-RGUI-02` | `AT-RGUI-17` |
 | **`WP-RGUI-15`** | **Track F** *(Diff & Telemetry)* | `src/api/golden_diff.npk` | Per-pixel linear/sRGB perceptual & channel comparator (`max_abs_channel_diff`, `mean_abs_err`, `psnr_db_q8`, outlier pixel percentage `> 2/255`) + false-color diff-heatmap `.png` writer via `npkimg` + `npkcompress`. | `WP-RGUI-01` | `AT-RGUI-18` |
 | **`WP-RGUI-16`** | **Track F** *(Diff & Telemetry)* | `src/api/frame_pacing_stats.npk` | Unified `FrameStats` collector (`cpu_scene_build_us`, `cpu_batch_us`, `backend_submit_us`, `draw_batches`, `opaque_px_culled_pct`, `active_backend`, `failover_epoch`) + ring buffer of last 240 frame times for `nitpick-ide` FPS/profiler HUD. | `WP-RGUI-01` | `AT-RGUI-19` |
@@ -160,7 +172,7 @@ After Phase 0 (`WP-RGUI-01..02`), **6 parallel worker seats (`Track A..F`)** exe
 | **`WP-RGUI-19`** | **Integration** | `src/api/theme_lut_cache.npk` | Zero-re-encode theme transition fast path: updates `0xFFFF` `COLRv1` foreground uniforms, `UnderlineDeco` diagnostic palettes, and tint uniforms across `RetainedScene` on dark<->light mode switch without re-shaping glyphs. | `WP-RGUI-17` | `AT-RGUI-09` |
 | **`WP-RGUI-20`** | **Integration** | `tests/test_vk_fb_parity.npk`, `scripts/run_backend_parity.sh` | 16-scene automated differential verification suite comparing `VulkanBackend` (Mesa `lavapipe` 1.4) vs `FramebufferBackend` across SDF cards, borders, Levien shadows, gradients, `COLRv1` emoji, Arabic/Indic/Latin Slug vs `ftgrays` text, and fractional `1.25x`/`1.5x` HiDPI scaling. | `WP-RGUI-15`, `WP-RGUI-17` | `AT-RGUI-18`, `AT-RGUI-20` |
 | **`WP-RGUI-21`** | **Integration** | `tests/test_live_hot_failover.npk` | 60-frame live animation test: renders frames `1..16` on `VulkanBackend`, sends `SIGKILL`/`SIGSEGV` to `npkvk-driver` during frame `17` submit, asserts frame `17` succeeds immediately via `FramebufferBackend` and matches golden frame `17` within parity tolerance (`PSNR >= 48 dB`), with `0` asset leaks! | `WP-RGUI-17`, `WP-RGUI-20` | `AT-RGUI-15`, `AT-RGUI-16`, `AT-RGUI-21` |
-| **`WP-RGUI-22`** | **Integration** | `tests/test_no_vulkan_graceful_boot.npk` | Runs `GuiRenderer` with `NPKVULKAN_DISABLE_ICD=1` (simulating headless server / bare Linux VM without `libvulkan.so.1`) -> verifies zero crash, `0 ms` wasted timeout, and immediate 60 Hz `FramebufferBackend` boot. | `WP-RGUI-17` | `AT-RGUI-15` |
+| **`WP-RGUI-22`** | **Integration** | `tests/test_no_vulkan_graceful_boot.npk` | Runs `GuiRenderer` with `NPKVULKAN_DISABLE_ICD=1` (read by the Nitpick process, since the driver child starts with an empty environment) (simulating headless server / bare Linux VM without `libvulkan.so.1`) -> verifies zero crash, `0 ms` wasted timeout, and immediate 60 Hz `FramebufferBackend` boot. | `WP-RGUI-17` | `AT-RGUI-15` |
 | **`WP-RGUI-23`** | **Polish & Proof** | `tests/test_timed_transform_idle.npk` | Proves 60 frames of an animated loading spinner + blinking cursor execute `0` `SceneBuilder` re-allocations and touch only the spinner/caret dirty tiles on `FramebufferBackend`. | `WP-RGUI-17` | `AT-RGUI-05`, `AT-RGUI-22` |
 | **`WP-RGUI-24`** | **Polish & Proof** | `tests/test_atlas_thrash_pinning.npk` | Renders `6,000` distinct CJK + Emoji glyphs in a single frame on both `VulkanBackend` and `FramebufferBackend` -> proves epoch-pinned atlas overflow creates secondary pages without evicting active-frame glyphs (`Vello #2156` gate). | `WP-RGUI-07`, `WP-RGUI-17` | `AT-RGUI-08` |
 | **`WP-RGUI-25`** | **Polish & Proof** | `tests/test_window_alpha_caps.npk` | Verifies transparent popup/window surface alpha negotiation (`CompositeAlpha::PreMultiplied` vs opaque fallback shadow margin when compositor/backend reports `supports_transparent_surface == false`). | `WP-RGUI-17` | `AT-RGUI-17` |
@@ -192,7 +204,7 @@ After Phase 0 (`WP-RGUI-01..02`), **6 parallel worker seats (`Track A..F`)** exe
 18. **`AT-RGUI-18` (Automated Golden Diff & Heatmap)**: `golden_diff.npk` computes deterministic `PSNR` and writes valid `.png` diff heatmaps via `npkimg` + `npkcompress`.
 19. **`AT-RGUI-19` (Zero-Allocation Steady-State Render Loop)**: After warmup frame 3, steady-state `renderer_render_frame` performs `0` heap allocations when scene capacity is unchanged.
 20. **`AT-RGUI-20` (16-Scene `VulkanBackend <-> FramebufferBackend` Parity)**: Non-text analytical primitives (opaque rects, SDF rounded rects, borders, gradients, Levien shadows, images) achieve `max_channel_diff <= 2` (`PSNR >= 48.0 dB`), and Slug-vs-`ftgrays` antialiased text scenes achieve `PSNR >= 38.0 dB` (`< 0.5%` subpixel AA fringe variance).
-21. **`AT-RGUI-21` (Sub-Frame Mid-Animation `SIGSEGV` Hot Failover)**: Killing `npkvk-driver` mid-frame produces a valid, artifact-free `FramebufferBackend` frame on the **very same `render_frame` call** (`0` black/torn frames).
+21. **`AT-RGUI-21` (Sub-Frame Mid-Animation `SIGSEGV` Hot Failover)**: Killing `npkvk-driver` mid-frame produces a valid, artifact-free `FramebufferBackend` frame on the **very same `render_frame` call** (`0` black/torn frames). A hung driver is detected only when the call's `within` expires, so that frame also costs the deadline.
 22. **`AT-RGUI-22` (120 Hz Frame Budget Compliance)**: CPU scene build + R-tree batching for a `3,500`-glyph IDE workspace completes in `< 0.5 ms` at `-O2` (`< 6%` of an `8.33 ms` 120 Hz frame budget).
 
 ---
@@ -200,8 +212,8 @@ After Phase 0 (`WP-RGUI-01..02`), **6 parallel worker seats (`Track A..F`)** exe
 ## 7. Live-Verified Phase-0 Nitpick Seed (`npkc --extra-picky=no-wildx` + NIKOS `SAFE`)
 
 Compiled and formally verified live on **2026-12-27**:
-- **`npkc --extra-picky=no-wildx`** (`3f8b455`) -> static zero-libc `-O0` and `-O2` ELFs both exited with **`0`**.
-- **NIKOS (`opt SROA` -> `ikos-pp -opt=basic` -> `ikos-analyzer -d=var-pack-dbm-congruence -a=boa -a=dbz -a=nullity -a=prover`)** -> **`104` total checks (`104` proven `Ok/Safe`), `0` errors, `0` warnings — verdict: `SAFE`**.
+- **`npkc --extra-picky=no-wildx`** (`3f8b455` and `2ab8d2c`) -> static zero-libc `-O0` and `-O2` ELFs both exited with **`0`**.
+- **NIKOS (`opt SROA` -> `ikos-pp -opt=basic` -> `ikos-analyzer -d=var-pack-dbm-congruence -a=boa -a=dbz -a=nullity -a=prover`)** -> **`182` checks: `114` ok, `68` unreachable, `0` errors, `0` warnings**. This covers the calls the harness makes with fixed arguments, not every input, and NIKOS does not model Nitpick traps such as `IntOverflow`; discharge `npkc --obligations` for those.
 
 ```nitpick
 // Phase-0 Executable Seed & NIKOS Formal Soundness Harness for npkrender-gui & npkgui (shaglama/npkrender-gui & shaglama/npkgui).
@@ -212,6 +224,8 @@ pub fixed int64:BACKEND_FRAMEBUFFER = 2i64;
 pub fixed int64:MAX_VK_FAULT_BUDGET = 3i64;
 
 // 1. Seam-Free Fractional HiDPI Edge Snapper (`wp_fractional_scale_v1` `scale_120`, e.g. 120 = 1.0x, 150 = 1.25x, 180 = 1.5x).
+// Snaps `start_px` and `end_px` independently from logical `Q26.6` coordinates (`1 px = 64 Q26.6`, `64 * 120 = 7680`),
+// guaranteeing `tile_a.end_px == tile_b.start_px` with ZERO 1-pixel seams!
 #[derive(Copy)]
 pub struct:PhysSpanPx = {
     int64:start_px;
@@ -221,11 +235,14 @@ pub struct:PhysSpanPx = {
 
 pub func:snap_physical_span_120 = PhysSpanPx(int64:pos_log_q6, int64:len_log_q6, int64:scale_120) pure never fails {
     int64:sc = is (scale_120 < 60i64) : 60i64 : (is (scale_120 > 480i64) : 480i64 : scale_120);
-    int64:p0 = is (pos_log_q6 < 0i64) : 0i64 : (is (pos_log_q6 > 104857600i64) : 104857600i64 : pos_log_q6);
+    // Negative positions are real (partly scrolled-off tiles): keep them, and floor instead of truncating towards zero.
+    int64:p0 = is (pos_log_q6 < (0i64 - 104857600i64)) : (0i64 - 104857600i64) : (is (pos_log_q6 > 104857600i64) : 104857600i64 : pos_log_q6);
     int64:ln = is (len_log_q6 < 0i64) : 0i64 : (is (len_log_q6 > 104857600i64) : 104857600i64 : len_log_q6);
     int64:p1 = p0 + ln;
-    int64:s_px = ((p0 * sc) + 3840i64) / 7680i64;
-    int64:e_px = ((p1 * sc) + 3840i64) / 7680i64;
+    int64:s_num = (p0 * sc) + 3840i64;
+    int64:e_num = (p1 * sc) + 3840i64;
+    int64:s_px = is (s_num < 0i64) : (0i64 - ((7679i64 - s_num) / 7680i64)) : (s_num / 7680i64);
+    int64:e_px = is (e_num < 0i64) : (0i64 - ((7679i64 - e_num) / 7680i64)) : (e_num / 7680i64);
     int64:sz = is (e_px > s_px) : (e_px - s_px) : 0i64;
     pass PhysSpanPx{ start_px: s_px, end_px: e_px, size_px: sz };
 };
@@ -254,7 +271,7 @@ pub func:on_vulkan_driver_fault = BackendSupervisor(BackendSupervisor:st) pure n
     };
 };
 
-// 3. Rounded-Rect Interior/AA Split Classifier (Zed GPUI Nov 2026 PR #66809 optimization: front-to-back opaque interior + AA border ring).
+// 3. Rounded-Rect Interior/AA Split Classifier (Zed GPUI Nov 2026 PR #66811 optimization: front-to-back opaque interior + AA border ring).
 #[derive(Copy)]
 pub struct:RRectSplitQ6 = {
     bool:has_opaque_core;
@@ -273,6 +290,7 @@ pub func:compute_opaque_rrect_core_q6 = RRectSplitQ6(int64:x0_q6, int64:y0_q6, i
     int64:lx1 = is (x1_q6 < lx0) : lx0 : (is (x1_q6 > 16777216i64) : 16777216i64 : x1_q6);
     int64:ly1 = is (y1_q6 < ly0) : ly0 : (is (y1_q6 > 16777216i64) : 16777216i64 : y1_q6);
     int64:rad = is (max_radius_q6 < 0i64) : 0i64 : (is (max_radius_q6 > 1048576i64) : 1048576i64 : max_radius_q6);
+    // Inset by `rad + 1px` (64 Q26.6) so the core is strictly 100% opaque outside the AA fringe!
     int64:inset = rad + 64i64;
     int64:cx0 = lx0 + inset;
     int64:cy0 = ly0 + inset;
@@ -307,22 +325,29 @@ pub func:solve_flex_row_2_q6 = FlexPairQ6(int64:avail_w_q6, int64:base0_q6, int6
     }
     int64:free_q6 = av - sum_base;
     int64:add0 = (free_q6 * g0) / sum_grow;
+    // Remainder goes deterministically to child 1 so `w0 + w1 == avail_w_q6` identically!
     int64:add1 = free_q6 - add0;
     pass FlexPairQ6{ w0_q6: b0 + add0, w1_q6: b1 + add1 };
 };
 
-pub func:resolve_scrollbar_visible = bool(int64:content_h_wide_q6, int64:content_h_narrow_q6, int64:viewport_h_q6) pure never fails {
-    if (content_h_wide_q6 > viewport_h_q6) { pass true; }
-    if (content_h_narrow_q6 > viewport_h_q6) { pass false; }
-    pass false;
+// The full-width measurement decides alone, once: if content fits without a scrollbar none is opened, even though the narrower
+// wrap would overflow (re-testing after narrowing is what oscillates). The second pass only lays out again at the narrow width.
+pub func:resolve_scrollbar_visible = bool(int64:content_h_wide_q6, int64:viewport_h_q6) pure never fails {
+    pass (content_h_wide_q6 > viewport_h_q6);
 };
 
 pub func:nikos_proof_harness = int32() never fails {
+    // 1. At 1.25x (`scale_120 = 150`), two adjacent 33px (`2112 Q26.6`) buttons at `0` and `2112` share exact edge `41px` with 0 seam!
     PhysSpanPx:btn0 = raw snap_physical_span_120(0i64, 2112i64, 150i64);
     PhysSpanPx:btn1 = raw snap_physical_span_120(2112i64, 2112i64, 150i64);
     if (btn0.end_px != btn1.start_px) { pass 1i32; }
     if ((btn0.size_px + btn1.size_px) != btn1.end_px) { pass 2i32; }
+    // A 200px tile starting at -100px ends at 100px, exactly where its neighbour starts
+    PhysSpanPx:off0 = raw snap_physical_span_120(0i64 - 6400i64, 12800i64, 120i64);
+    PhysSpanPx:off1 = raw snap_physical_span_120(6400i64, 12800i64, 120i64);
+    if ((off0.start_px != (0i64 - 100i64)) || (off0.end_px != off1.start_px)) { pass 9i32; }
 
+    // 2. Vulkan `EDriverFault` failover swaps to Framebuffer (`2`), forces full-viewport damage, and trips breaker on 3rd fault
     BackendSupervisor:s0 = BackendSupervisor{ active_backend: 1i64, backend_epoch: 1i64, vk_fault_count: 0i64, circuit_locked_fb: false, force_full_damage: false };
     BackendSupervisor:s1 = raw on_vulkan_driver_fault(s0);
     if ((s1.active_backend != 2i64) || (!s1.force_full_damage) || s1.circuit_locked_fb) { pass 3i32; }
@@ -330,14 +355,17 @@ pub func:nikos_proof_harness = int32() never fails {
     BackendSupervisor:s3 = raw on_vulkan_driver_fault(s2);
     if (!s3.circuit_locked_fb) { pass 4i32; }
 
+    // 3. Opaque 200x100px (`12800x6400 Q26.6`) rounded rect with 8px (`512 Q26.6`) radius splits off inner core (`inset = 576`)
     RRectSplitQ6:rr = raw compute_opaque_rrect_core_q6(0i64, 0i64, 12800i64, 6400i64, 512i64, 255u8);
     if ((!rr.has_opaque_core) || (rr.core_x0_q6 != 576i64) || (rr.core_x1_q6 != 12224i64)) { pass 5i32; }
 
+    // 4. Flexbox exact conservation: `avail = 1000`, `base = 100 + 100`, `grow = 1 : 2` -> `100 + 266 = 366` and `100 + 534 = 634`, sum == `1000`
     FlexPairQ6:fp = raw solve_flex_row_2_q6(1000i64, 100i64, 1i64, 100i64, 2i64);
     if (((fp.w0_q6 + fp.w1_q6) != 1000i64) || (fp.w0_q6 != 366i64) || (fp.w1_q6 != 634i64)) { pass 6i32; }
 
-    if (raw resolve_scrollbar_visible(500i64, 520i64, 500i64)) { pass 7i32; }
-    if (!(raw resolve_scrollbar_visible(501i64, 540i64, 500i64))) { pass 8i32; }
+    // 5. Scrollbar hysteresis termination when wide content fits (`500 <= 500`), whatever the narrow wrap would measure
+    if (raw resolve_scrollbar_visible(500i64, 500i64)) { pass 7i32; }
+    if (!(raw resolve_scrollbar_visible(501i64, 500i64))) { pass 8i32; }
 
     pass 0i32;
 };
@@ -347,22 +375,23 @@ func:main = int32(cstring[]:argv) {
     exit (raw nikos_proof_harness());
 };
 
+// Exit codes: nitpick-libs/PLAYBOOK.md section 3 (DriverLeak = 103 is this stack's own; the PLAYBOOK assigns none).
 func:failsafe = int32(Error:e) {
     pick (e) {
-        (OutOfBounds)       { exit 84i32; },
-        (IntOverflow)       { exit 83i32; },
-        (DivByZero)         { exit 86i32; },
-        (DivOverflow)       { exit 87i32; },
-        (ShiftRange)        { exit 85i32; },
-        (LimitViolated)     { exit 81i32; },
-        (DecreasesViolated) { exit 99i32; },
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
         (HeapOom)           { exit 92i32; },
         (HeapBadRequest)    { exit 91i32; },
-        (StackExhausted)    { exit 97i32; },
-        (MachineFault)      { exit 98i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
         (Unreachable)       { exit 95i32; },
         (WildLeak)          { exit 96i32; },
-        (DriverLeak)        { exit 94i32; },
+        (DriverLeak)        { exit 103i32; },
         (*)                 { exit 99i32; }
     }
     exit 9i32;
