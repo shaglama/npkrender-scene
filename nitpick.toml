@@ -7,7 +7,7 @@
 [project]
 name        = "npkrender_gui"
 version     = "0.1.0"
-description = "Unified retained/immediate scene graph, ExternalSurface & sub-frame Vulkan->FB failover"
+description = "Scene layer over npkrender-gpu and npkrender-fb: SceneIR, batching, glyph and asset caches, sub-frame GPU->FB failover"
 authors     = ["Randy"]
 target      = "library"
 
@@ -29,13 +29,12 @@ lld-flags     = ["-static"]
 
 # EMPTY ON PURPOSE. The compiler parses this table but resolves nothing from it yet, and its form is `{ path, version }`,
 # never a git URL (BUILD_REFERENCE.md section 1). This package depends on, and must be built after:
-#   npkvulkan
+#   npkrender-gpu   (the GPU renderer; npkvulkan is reached only through it, and directly only under integration/)
 #   npkrender-fb
 #   npkimg
 #   npkcompress
 #   npktext-shape
 #   npksvg
-#   npkshader
 [dependencies]
 
 # Compile, link, run, exit 0. Add a table for each suite as its directory gets its first test, not before.

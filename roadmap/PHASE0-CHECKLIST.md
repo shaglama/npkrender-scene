@@ -5,7 +5,8 @@ Date: 2026-12-27
 
 - **Upstream Repository**: `https://github.com/shaglama/npkrender-gui` (skeleton commit `c3dab1eb6b59f70cea3b9003b92f18dfb9e5fe73`)
 - **Ecosystem Build Tier**: `Tier 2` (Linux-only)
-- **Scope**: `56` Work Packages | `22` Frozen Interface Ports | `50` Acceptance Gates (master blueprint `36` / `12` / `30`, integration blueprint `20` / `10` / `20`)
+- **Role**: the scene layer over the two renderers, `npkrender-gpu` and `npkrender-fb`. It holds no shader and no Vulkan call.
+- **Scope**: `55` Work Packages | `22` Frozen Interface Ports | `53` Acceptance Gates (master blueprint `35` / `12` / `33`, with `WP-RGUI-14` and `WP-RGUI-35` moved to `npkrender-gpu`; integration blueprint `20` / `10` / `20`)
 
 ## Included Blueprints
 - `research/NPKRENDER-GUI-MASTER-BLUEPRINT.md`

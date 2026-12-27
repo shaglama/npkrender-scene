@@ -1,4 +1,4 @@
-// Phase-0 Executable Seed & NIKOS Formal Soundness Harness for 7-Repo Rendering Integration (npkvulkan + npkrender-fb + npkrender-gui + foundations).
+// Phase-0 Executable Seed & NIKOS Formal Soundness Harness for 8-Repo Rendering Integration (npkvulkan + npkrender-gpu + npkrender-fb + npkrender-gui + foundations).
 mod:npkrender_integration_seed;
 
 pub fixed uint32:PSO_CACHE_MAGIC_NPK = 1313885008u32; // "NPKP" = 0x4E504B50
@@ -8,7 +8,7 @@ pub fixed int64:GLYPH_ENC_ATLAS_R8   = 3i64;
 pub fixed int64:GLYPH_ENC_COLOR_BGRA = 4i64;
 
 // 1. Negotiates exact glyph pipeline (`Slug 2026 GPU curves` vs `5-tap FIR LCD` vs `ftgrays R8Unorm` vs `COLRv1 Bgra8Premul`)
-// across `npkvulkan` and `npkrender-fb` capabilities without re-shaping!
+// across `npkrender-gpu` and `npkrender-fb` capabilities without re-shaping.
 pub func:select_glyph_encoding = int64(bool:is_color_glyph, int64:ppem_q6, bool:caps_slug_gpu, bool:caps_dual_src_lcd, bool:has_non_axis_transform) pure never fails {
     if (is_color_glyph) {
         pass 4i64;
@@ -34,13 +34,13 @@ pub func:validate_pso_cache_header = bool(uint32:magic, uint32:vendor_id, uint32
     pass true;
 };
 
-// 3. Cross-Backend (`npkvulkan` Lavapipe <-> `npkrender-fb` SIMD) Per-Pixel Analytical Channel Parity Gate (`max_diff <= tol`).
-pub func:pixel_bgra_within_tol = bool(uint32:vk_bgra, uint32:fb_bgra, int64:max_tol) pure never fails {
+// 3. Cross-Backend (`npkrender-gpu` on lavapipe <-> `npkrender-fb` SIMD) Per-Pixel Analytical Channel Parity Gate (`max_diff <= tol`).
+pub func:pixel_bgra_within_tol = bool(uint32:gpu_bgra, uint32:fb_bgra, int64:max_tol) pure never fails {
     int64:tol = is (max_tol < 0i64) : 0i64 : (is (max_tol > 255i64) : 255i64 : max_tol);
-    int64:vb = (vk_bgra & 255u32) => int64;
-    int64:vg = ((vk_bgra >> 8u32) & 255u32) => int64;
-    int64:vr = ((vk_bgra >> 16u32) & 255u32) => int64;
-    int64:va = ((vk_bgra >> 24u32) & 255u32) => int64;
+    int64:vb = (gpu_bgra & 255u32) => int64;
+    int64:vg = ((gpu_bgra >> 8u32) & 255u32) => int64;
+    int64:vr = ((gpu_bgra >> 16u32) & 255u32) => int64;
+    int64:va = ((gpu_bgra >> 24u32) & 255u32) => int64;
 
     int64:fb_b = (fb_bgra & 255u32) => int64;
     int64:fb_g = ((fb_bgra >> 8u32) & 255u32) => int64;
@@ -60,7 +60,7 @@ pub func:pixel_bgra_within_tol = bool(uint32:vk_bgra, uint32:fb_bgra, int64:max_
 };
 
 pub func:nikos_proof_harness = int32() never fails {
-    // 1. 24px (`1536 Q26.6`) heading on Vulkan picks Slug GPU (`1`), on FB picks R8Unorm (`3`); 13px (`832 Q26.6`) code picks LCD (`2`)
+    // 1. 24px (`1536 Q26.6`) heading on the GPU renderer picks Slug GPU (`1`), on FB picks R8Unorm (`3`); 13px (`832 Q26.6`) code picks LCD (`2`)
     if ((raw select_glyph_encoding(false, 1536i64, true, true, false)) != 1i64) { pass 1i32; }
     if ((raw select_glyph_encoding(false, 1536i64, false, true, false)) != 3i64) { pass 2i32; }
     if ((raw select_glyph_encoding(false, 832i64, true, true, false)) != 2i64) { pass 3i32; }

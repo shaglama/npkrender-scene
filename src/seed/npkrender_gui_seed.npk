@@ -1,9 +1,9 @@
 // Phase-0 Executable Seed & NIKOS Formal Soundness Harness for npkrender-gui & npkgui (shaglama/npkrender-gui & shaglama/npkgui).
 mod:npkrender_gui_seed;
 
-pub fixed int64:BACKEND_VULKAN      = 1i64;
+pub fixed int64:BACKEND_GPU         = 1i64;
 pub fixed int64:BACKEND_FRAMEBUFFER = 2i64;
-pub fixed int64:MAX_VK_FAULT_BUDGET = 3i64;
+pub fixed int64:MAX_GPU_FAULT_BUDGET = 3i64;
 
 // 1. Seam-Free Fractional HiDPI Edge Snapper (`wp_fractional_scale_v1` `scale_120`, e.g. 120 = 1.0x, 150 = 1.25x, 180 = 1.5x).
 // Snaps `start_px` and `end_px` independently from logical `Q26.6` coordinates (`1 px = 64 Q26.6`, `64 * 120 = 7680`),
@@ -29,25 +29,25 @@ pub func:snap_physical_span_120 = PhysSpanPx(int64:pos_log_q6, int64:len_log_q6,
     pass PhysSpanPx{ start_px: s_px, end_px: e_px, size_px: sz };
 };
 
-// 2. `npkrender-gui` Atomic `Vulkan -> Framebuffer` Hot-Failover & Circuit-Breaker Supervisor (`D-149` fault isolation!).
+// 2. `npkrender-gui` Atomic `GPU -> Framebuffer` Hot-Failover & Circuit-Breaker Supervisor (`D-149` fault isolation).
 #[derive(Copy)]
 pub struct:BackendSupervisor = {
     int64:active_backend;
     int64:backend_epoch;
-    int64:vk_fault_count;
+    int64:gpu_fault_count;
     bool:circuit_locked_fb;
     bool:force_full_damage;
 };
 
-pub func:on_vulkan_driver_fault = BackendSupervisor(BackendSupervisor:st) pure never fails {
+pub func:on_gpu_backend_fault = BackendSupervisor(BackendSupervisor:st) pure never fails {
     int64:prev_ep = is (st.backend_epoch < 0i64) : 0i64 : (is (st.backend_epoch > 1000000000i64) : 1000000000i64 : st.backend_epoch);
-    int64:prev_fc = is (st.vk_fault_count < 0i64) : 0i64 : (is (st.vk_fault_count > 1000i64) : 1000i64 : st.vk_fault_count);
+    int64:prev_fc = is (st.gpu_fault_count < 0i64) : 0i64 : (is (st.gpu_fault_count > 1000i64) : 1000i64 : st.gpu_fault_count);
     int64:next_fc = prev_fc + 1i64;
     bool:tripped = (next_fc >= 3i64) || st.circuit_locked_fb;
     pass BackendSupervisor{
         active_backend: 2i64,
         backend_epoch: prev_ep + 1i64,
-        vk_fault_count: next_fc,
+        gpu_fault_count: next_fc,
         circuit_locked_fb: tripped,
         force_full_damage: true
     };
@@ -129,12 +129,12 @@ pub func:nikos_proof_harness = int32() never fails {
     PhysSpanPx:off1 = raw snap_physical_span_120(6400i64, 12800i64, 120i64);
     if ((off0.start_px != (0i64 - 100i64)) || (off0.end_px != off1.start_px)) { pass 9i32; }
 
-    // 2. Vulkan `EDriverFault` failover swaps to Framebuffer (`2`), forces full-viewport damage, and trips breaker on 3rd fault
-    BackendSupervisor:s0 = BackendSupervisor{ active_backend: 1i64, backend_epoch: 1i64, vk_fault_count: 0i64, circuit_locked_fb: false, force_full_damage: false };
-    BackendSupervisor:s1 = raw on_vulkan_driver_fault(s0);
+    // 2. A lost GPU renderer (`EGpuLost`) swaps to Framebuffer (`2`), forces full-viewport damage, and trips the breaker on the 3rd fault
+    BackendSupervisor:s0 = BackendSupervisor{ active_backend: 1i64, backend_epoch: 1i64, gpu_fault_count: 0i64, circuit_locked_fb: false, force_full_damage: false };
+    BackendSupervisor:s1 = raw on_gpu_backend_fault(s0);
     if ((s1.active_backend != 2i64) || (!s1.force_full_damage) || s1.circuit_locked_fb) { pass 3i32; }
-    BackendSupervisor:s2 = raw on_vulkan_driver_fault(s1);
-    BackendSupervisor:s3 = raw on_vulkan_driver_fault(s2);
+    BackendSupervisor:s2 = raw on_gpu_backend_fault(s1);
+    BackendSupervisor:s3 = raw on_gpu_backend_fault(s2);
     if (!s3.circuit_locked_fb) { pass 4i32; }
 
     // 3. Opaque 200x100px (`12800x6400 Q26.6`) rounded rect with 8px (`512 Q26.6`) radius splits off inner core (`inset = 576`)
