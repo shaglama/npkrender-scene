@@ -5,7 +5,7 @@ Date: 2026-12-27
 
 - **Upstream Repository**: `https://github.com/shaglama/npkrender-gui` (skeleton commit `c3dab1eb6b59f70cea3b9003b92f18dfb9e5fe73`)
 - **Ecosystem Build Tier**: `Tier 2` (Linux-only)
-- **Scope**: `48` Work Packages | `22` Frozen Interface Ports | `42` Acceptance Gates
+- **Scope**: `56` Work Packages | `22` Frozen Interface Ports | `50` Acceptance Gates (master blueprint `36` / `12` / `30`, integration blueprint `20` / `10` / `20`)
 
 ## Included Blueprints
 - `research/NPKRENDER-GUI-MASTER-BLUEPRINT.md`
@@ -17,6 +17,7 @@ Each seed compiles with `npkc --extra-picky=no-wildx`, links and exits `0` at `-
 
 - `src/seed/npkrender_gui_seed.npk`: NIKOS `0` errors, `0` warnings (`182` checks: `114` `Ok`, `68` `Unreachable`)
 - `src/seed/npkrender_integration_seed.npk`: NIKOS `0` errors, `0` warnings (`58` checks: `26` `Ok`, `32` `Unreachable`)
+- `src/seed/npkrender_glyph_seed.npk`: NIKOS `0` errors, `0` warnings (`124` checks: `82` `Ok`, `42` `Unreachable`). The glyph pipeline contracts (`src/glyph/`, `WP-RGUI-29..36`); moved here from `npkgui` in the third review pass.
 
 ## Quick Verification Command
 ```bash

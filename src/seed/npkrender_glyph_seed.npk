@@ -1,0 +1,147 @@
+// Phase-0 Executable Seed & NIKOS Soundness Harness for the npkrender-gui glyph pipeline (src/glyph/, PORT-RGUI-06).
+// These contracts were first written in npkgui's font seed; they moved here with the rasterizer (WP-RGUI-29..36).
+mod:npkrender_glyph_seed;
+
+pub fixed int64:Q26_6_ONE_PIXEL      = 64i64;
+pub fixed int64:Q26_6_FULL_CELL_AREA = 8192i64; // 2 * 64 * 64
+pub fixed int64:SUBPIXEL_SIZE_CAP_PX = 48i64;
+pub fixed int64:VAR_COORD_STEP       = 512i64;  // F2Dot14: 1/32 of the unit interval
+
+// Packs `(font_instance:16, glyph_id:16, size_q6:20, x_phase_2bit:2, render_mode:2)` into a deterministic 64-bit GlyphCacheKey.
+// Forces `x_phase = 0` when `size_q6 > 48 * 64` (3072): quarter-pixel phases are not visible on large text and would
+// quadruple its atlas use. `font_id` is a font instance id from `intern_font_instance`, never a bare font id.
+pub func:pack_glyph_cache_key = uint64(int64:font_id, int64:glyph_id, int64:size_q6, int64:subpx_x_q6, int64:mode) pure never fails {
+    uint64:fid = ((is (font_id < 0i64) : 0i64 : font_id) =>! uint64) & 65535u64;
+    uint64:gl_id = ((is (glyph_id < 0i64) : 0i64 : glyph_id) =>! uint64) & 65535u64;
+    int64:clamped_sz = is (size_q6 < 64i64) : 64i64 : (is (size_q6 > 1048575i64) : 1048575i64 : size_q6);
+    int64:raw_phase = ((is (subpx_x_q6 < 0i64) : 0i64 : subpx_x_q6) & 63i64) >> 4i64; // 0..3 quarter-pixel bin
+    int64:eff_phase = is (clamped_sz > 3072i64) : 0i64 : raw_phase;
+    uint64:m = ((is (mode < 0i64) : 0i64 : mode) =>! uint64) & 3u64;
+    pass ((fid << 40u64) | (gl_id << 24u64) | ((clamped_sz =>! uint64) << 4u64) | ((eff_phase =>! uint64) << 2u64) | m);
+};
+
+// Epoch-locked current-frame atlas pin invariant:
+// an atlas slot may be evicted only when `slot_last_epoch + 1 < current_frame_epoch` (never in the frame that drew it).
+pub func:can_evict_atlas_slot = bool(int64:slot_last_epoch, int64:current_frame_epoch) pure never fails {
+    if ((slot_last_epoch < 0i64) || (current_frame_epoch <= 1i64)) { pass false; }
+    if (slot_last_epoch > 4611686018427387900i64) { pass false; }
+    pass ((slot_last_epoch + 1i64) < current_frame_epoch);
+};
+
+// A normalized variation coordinate (F2Dot14, -16384..16384) snapped to a multiple of `VAR_COORD_STEP`, so an animated
+// axis can create at most 65 instances of a font. The shaper and the rasterizer both use the snapped value.
+pub func:quantize_var_coord_f2dot14 = int64(int64:coord) pure never fails {
+    int64:c = is (coord < (0i64 - 16384i64)) : (0i64 - 16384i64) : (is (coord > 16384i64) : 16384i64 : coord);
+    int64:shifted = c + 16384i64; // 0..32768
+    pass ((((shifted + 256i64) >> 9i64) << 9i64) - 16384i64);
+};
+
+// OpenType Y-up design units -> Y-down `Q26.6` screen coordinates (the single boundary flip).
+#[derive(Copy)]
+pub struct:PointQ26_6 = {
+    int64:x_q6;
+    int64:y_q6;
+};
+
+pub func:design_yup_to_screen_q6 = PointQ26_6(int64:dx_du, int64:dy_du, int64:ppem_q6, int64:upem, int64:origin_x_q6, int64:baseline_y_q6) pure never fails {
+    if ((upem <= 0i64) || (upem > 32768i64)) {
+        pass PointQ26_6{ x_q6: origin_x_q6, y_q6: baseline_y_q6 };
+    }
+    int64:cx = is (dx_du < (0i64 - 65536i64)) : (0i64 - 65536i64) : (is (dx_du > 65536i64) : 65536i64 : dx_du);
+    int64:cy = is (dy_du < (0i64 - 65536i64)) : (0i64 - 65536i64) : (is (dy_du > 65536i64) : 65536i64 : dy_du);
+    int64:cp = is (ppem_q6 < 0i64) : 0i64 : (is (ppem_q6 > 262144i64) : 262144i64 : ppem_q6);
+    int64:ox = is (origin_x_q6 < (0i64 - 1073741824i64)) : (0i64 - 1073741824i64) : (is (origin_x_q6 > 1073741824i64) : 1073741824i64 : origin_x_q6);
+    int64:by = is (baseline_y_q6 < (0i64 - 1073741824i64)) : (0i64 - 1073741824i64) : (is (baseline_y_q6 > 1073741824i64) : 1073741824i64 : baseline_y_q6);
+    // Round half away from zero, as FreeType's `FT_MulFix` does; `/` alone truncates and loses up to 1/64 px.
+    int64:half = upem >> 1i64;
+    int64:nx = cx * cp;
+    int64:ny = cy * cp;
+    int64:sx = is (nx < 0i64) : ((nx - half) / upem) : ((nx + half) / upem);
+    int64:sy = is (ny < 0i64) : ((ny - half) / upem) : ((ny + half) / upem);
+    // Y negation: +dy_du above the baseline maps to `baseline_y_q6 - sy` in top-down pixels.
+    pass PointQ26_6{ x_q6: ox + sx, y_q6: by - sy };
+};
+
+// FreeType `ftgrays.c` integer non-zero winding cell area -> `R8Unorm` (`0..255`) coverage, stated on `Q26.6` cells.
+// Full pixel coverage is `|w| == 2 * 64 * 64 = 8192`. The rasterizer itself uses 24.8 cells (full cell 131072).
+pub func:winding_area_to_r8 = uint8(int64:cover_acc, int64:cell_area) pure never fails {
+    int64:ca = is (cover_acc < (0i64 - 1048576i64)) : (0i64 - 1048576i64) : (is (cover_acc > 1048576i64) : 1048576i64 : cover_acc);
+    int64:ar = is (cell_area < (0i64 - 134217728i64)) : (0i64 - 134217728i64) : (is (cell_area > 134217728i64) : 134217728i64 : cell_area);
+    int64:w = (ca * 128i64) - ar;
+    int64:mag = is (w < 0i64) : (0i64 - w) : w;
+    int64:clamped = is (mag > 8192i64) : 8192i64 : mag;
+    int64:cov255 = ((clamped * 255i64) + 4096i64) >> 13i64;
+    pass (cov255 =>! uint8);
+};
+
+// Slug quadratic root-eligibility bitcode (`0x2E74`), as in the public reference shader.
+pub func:slug_calc_root_code = uint32(int64:y1, int64:y2, int64:y3) pure never fails {
+    uint32:b1 = is (y1 < 0i64) : 1u32 : 0u32;
+    uint32:b2 = is (y2 < 0i64) : 2u32 : 0u32;
+    uint32:b3 = is (y3 < 0i64) : 4u32 : 0u32;
+    uint32:shift = b1 | b2 | b3;
+    pass ((11892u32 >> shift) & 257u32); // 0x2E74 = 11892, 0x0101 = 257
+};
+
+pub func:nikos_proof_harness = int32() never fails {
+    // 1. Subpixel phase preserved at 14px (`14 * 64 = 896`), collapsed to phase 0 at 64px (`64 * 64 = 4096 > 3072`)
+    uint64:k_small_p2 = raw pack_glyph_cache_key(1i64, 42i64, 896i64, 32i64, 0i64);
+    uint64:k_small_p0 = raw pack_glyph_cache_key(1i64, 42i64, 896i64, 0i64, 0i64);
+    if (k_small_p2 == k_small_p0) { pass 1i32; }
+    uint64:k_large_p2 = raw pack_glyph_cache_key(1i64, 42i64, 4096i64, 32i64, 0i64);
+    uint64:k_large_p0 = raw pack_glyph_cache_key(1i64, 42i64, 4096i64, 0i64, 0i64);
+    if (k_large_p2 != k_large_p0) { pass 2i32; }
+
+    // 2. Current-frame & previous-frame epoch pin check
+    if (raw can_evict_atlas_slot(10i64, 10i64)) { pass 3i32; }
+    if (raw can_evict_atlas_slot(9i64, 10i64)) { pass 4i32; }
+    if (!(raw can_evict_atlas_slot(8i64, 10i64))) { pass 5i32; }
+
+    // 3. Y-up (ascent +500/1000 upem at 16px = 1024 Q26.6, baseline y=200px=12800) -> y = 12800 - 512 = 12288 (192px)
+    PointQ26_6:pt = raw design_yup_to_screen_q6(0i64, 500i64, 1024i64, 1000i64, 640i64, 12800i64);
+    if ((pt.x_q6 != 640i64) || (pt.y_q6 != 12288i64)) { pass 6i32; }
+
+    // 4. Analytical winding area: full cover (`cover_acc=64, area=0 -> w=8192 -> 255`), half cover (`cover_acc=64, area=4096 -> 128`)
+    if ((raw winding_area_to_r8(64i64, 0i64)) != 255u8) { pass 7i32; }
+    uint8:half = raw winding_area_to_r8(64i64, 4096i64);
+    if ((half < 127u8) || (half > 128u8)) { pass 8i32; }
+
+    // 5. Slug root eligibility code when curve crosses y=0 upward (`y1=-10, y2=0, y3=+10 -> shift=1 -> (0x2E74 >> 1) & 0x0101 = 0x0100 = 256`)
+    if ((raw slug_calc_root_code(0i64 - 10i64, 0i64, 10i64)) != 256u32) { pass 9i32; }
+
+    // 6. Variation coordinates snap to multiples of 512 and keep the ends of the axis: 0.1 (1638) -> 1536, +1.0 and -1.0 stay
+    if ((raw quantize_var_coord_f2dot14(1638i64)) != 1536i64) { pass 10i32; }
+    if ((raw quantize_var_coord_f2dot14(16384i64)) != 16384i64) { pass 11i32; }
+    if ((raw quantize_var_coord_f2dot14(0i64 - 16384i64)) != (0i64 - 16384i64)) { pass 12i32; }
+    if ((raw quantize_var_coord_f2dot14(0i64 - 1638i64)) != (0i64 - 1536i64)) { pass 13i32; }
+    if ((raw quantize_var_coord_f2dot14(99999i64)) != 16384i64) { pass 14i32; }
+
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 2i32; }
+    exit (raw nikos_proof_harness());
+};
+
+// Exit codes: nitpick-libs/PLAYBOOK.md section 3 (DriverLeak = 103 is this stack's own; the PLAYBOOK assigns none).
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
