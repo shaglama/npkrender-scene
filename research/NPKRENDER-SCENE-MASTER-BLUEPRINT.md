@@ -1,17 +1,19 @@
 Model: Neon
 Date: 2026-12-27
-Project: `npkrender-gui` (The Scene Layer of the Nitpick Rendering Stack: Backend-Neutral `SceneIR`, Batching, Asset and Glyph Caches, Lowering to `npkrender-gpu` and `npkrender-fb`, and Live GPU-to-CPU Failover)
-Target Repository: `https://github.com/shaglama/npkrender-gui` (initial commit `c3dab1eb6b59f70cea3b9003b92f18dfb9e5fe73`, `Apache-2.0`)
+Project: `npkrender-scene` (The Scene Layer of the Nitpick Rendering Stack: Backend-Neutral `SceneIR`, Batching, Asset and Glyph Caches, Lowering to `npkrender-gpu` and `npkrender-fb`, and Live GPU-to-CPU Failover)
+Target Repository: `https://github.com/shaglama/npkrender-scene` (initial commit `c3dab1eb6b59f70cea3b9003b92f18dfb9e5fe73`, `Apache-2.0`)
 Renderers Underneath: `npkrender-gpu` (the GPU renderer; its first device is Vulkan through `npkvulkan`, `8c9b515`), `npkrender-fb` (`c6fadab`, the zero-C SIMD software and direct-scanout renderer). Other GPU APIs are later devices of `npkrender-gpu`, not backends of this library
 Foundation Dependencies: `npkimg` (`91ed846`), `npktext-shape` (`c7bd6c3`), `npkcompress` (`e934f11`), `npksvg` (`2afffbb`; compiles OpenType `SVG ` glyph documents for the colour-glyph compositor)
 Mandate: `safety > correctness > performance > all else` (`100% --extra-picky=no-wildx`, pointer-free flat `SceneIR`, R-tree `BoundsTree` batching, Slug 2026 / `hb-gpu` GPU curves + `ftgrays` SIMD CPU parity, `< 1`-frame live `GPU -> Framebuffer` hot failover, Z3/`npkprove` + NIKOS `SAFE`)
 Scope: `35` Work Packages (`WP-RGUI-01..37`; `WP-RGUI-14` and `WP-RGUI-35` moved to `npkrender-gpu`), `12` Ports, `33` Acceptance Gates in this blueprint; the integration blueprint beside it adds `20` / `10` / `20`.
 
-# `npkrender-gui` Master Architecture & Parallel Implementation Blueprint
+# `npkrender-scene` Master Architecture & Parallel Implementation Blueprint
+
+Name: this repository was `npkrender-gui` until 2026-12-27. It was renamed because the old name was confused with `npkgui`, the toolkit, and because it draws nothing itself: it is the scene layer over the two renderers, `npkrender-gpu` and `npkrender-fb`. Identifiers keep the `RGUI` prefix (`WP-RGUI-NN`, `PORT-RGUI-NN`, `AT-RGUI-NN`), because ids are never renumbered. The package name is `npkrender_scene` and the main seed is `src/seed/npkrender_scene_seed.npk`.
 
 ## 1. Executive Mandate & Architectural Role
 
-**`shaglama/npkrender-gui`** (`NPKRender-GUI -- GUI Rendering Library in Nitpick`, initial commit `c3dab1eb6b59f70cea3b9003b92f18dfb9e5fe73`, `Apache-2.0`) is the **scene layer** of the rendering stack. It sits between the widget toolkit (**`npkgui`**) and the two renderers, and it is the only repository that knows both of them. It draws no pixel itself and holds no shader and no Vulkan call. (The name is historical: the repository that draws on a GPU is `npkrender-gpu`, the twin of `npkrender-fb`, and this one is the layer over the pair.)
+**`shaglama/npkrender-scene`** (`NPKRender-Scene -- Scene Rendering Library in Nitpick`, initial commit `c3dab1eb6b59f70cea3b9003b92f18dfb9e5fe73`, `Apache-2.0`) is the **scene layer** of the rendering stack. It sits between the widget toolkit (**`npkgui`**) and the two renderers, and it is the only repository that knows both of them. It draws no pixel itself and holds no shader and no Vulkan call. (The name is historical: the repository that draws on a GPU is `npkrender-gpu`, the twin of `npkrender-fb`, and this one is the layer over the pair.)
 
 1. **The GPU renderer, `npkrender-gpu` (`shaglama/npkrender-gpu`)**: draws the instance records this library lowers its `BatchPlan` to (`WP-RGUI-09`): front-to-back depth-culled opaque interiors, instanced SDF rounded quads and borders, Raph Levien `erf7` analytical shadows, **Slug 2026 / HarfBuzz `hb-gpu`-class** quadratic Bézier and `COLRv1` glyph shaders (`RGBA16I` curve texels + `RG16UI` band tables), and dual-Kawase backdrop blurs. Its first device is Vulkan 1.4/1.3 through `npkvulkan`'s supervised driver process. The shaders, the pipelines and the pass graph are that repository's.
 2. **The CPU renderer, `npkrender-fb` (`shaglama/npkrender-fb`)**: draws the `FbPrimCmd` list this library lowers the **same `SceneIR`** to (`WP-RGUI-11`), in `16 x 16` L1-cached SIMD tile bins with `buffer_age` (`1..3`) dirty-rect damage tracking, `ftgrays`-class `Q26.6` analytical / 5-tap FIR LCD glyph pages, `Q16.16` `ERF_LUT` analytical shadows, and zero-C scanout over Wayland `wl_shm`, X11 `MIT-SHM`, Linux DRM/KMS (`/dev/dri/cardN`), `/dev/fb0`, or headless CI buffers.
@@ -22,13 +24,13 @@ Scope: `35` Work Packages (`WP-RGUI-01..37`; `WP-RGUI-14` and `WP-RGUI-35` moved
 
 ## 2. 2025–2026 Industry Synthesis & Five Core Design Wins
 
-`npkrender-gui` synthesizes the five decisive 2025–2026 breakthroughs from **Zed `gpui` (standalone Dec 2026)**, **Linebender `Vello` (`vello_gpu` + `vello_cpu` Sparse Strips, Oct–Dec 2026)**, **Slug / HarfBuzz `hb-gpu` (public domain Mar 2026)**, **Flutter `Impeller`**, and **Iced (`iced_renderer` fallback compositor)**:
+`npkrender-scene` synthesizes the five decisive 2025–2026 breakthroughs from **Zed `gpui` (standalone Dec 2026)**, **Linebender `Vello` (`vello_gpu` + `vello_cpu` Sparse Strips, Oct–Dec 2026)**, **Slug / HarfBuzz `hb-gpu` (public domain Mar 2026)**, **Flutter `Impeller`**, and **Iced (`iced_renderer` fallback compositor)**:
 
-| 2025–2026 Industry Lesson | Empirical Evidence | How `npkrender-gui` Implements It |
+| 2025–2026 Industry Lesson | Empirical Evidence | How `npkrender-scene` Implements It |
 | :--- | :--- | :--- |
-| **1. Hybrid CPU Prep + Standard Vertex/Fragment Beats Compute-Only UI** | Linebender moved compute-only Vello (`0.8.0`) to `vello_research` in Oct 2026 (`vello_gpu` + `vello_cpu` Sparse Strips won) due to mobile Adreno/Mali workgroup bugs and transient buffer exhaustion ([vello_cpu](https://lib.rs/crates/vello_cpu)). | `npkrender-gui` pre-bins and sorts on the CPU, then hands instanced batches to `npkrender-gpu` (vertex and fragment pipelines only, no compute) and `16 x 16` SIMD tiles to `npkrender-fb`. |
+| **1. Hybrid CPU Prep + Standard Vertex/Fragment Beats Compute-Only UI** | Linebender moved compute-only Vello (`0.8.0`) to `vello_research` in Oct 2026 (`vello_gpu` + `vello_cpu` Sparse Strips won) due to mobile Adreno/Mali workgroup bugs and transient buffer exhaustion ([vello_cpu](https://lib.rs/crates/vello_cpu)). | `npkrender-scene` pre-bins and sorts on the CPU, then hands instanced batches to `npkrender-gpu` (vertex and fragment pipelines only, no compute) and `16 x 16` SIMD tiles to `npkrender-fb`. |
 | **2. R-Tree `BoundsTree` + Opaque Rounded-Rect Core Splitting** | Zed `gpui`'s Nov 2026 PR stack (`#66806–#67223`) cut draw batches `20 -> 4` via primitive-aware R-tree ordering and cut GPU time **47–70%** by splitting opaque rounded rects into a depth-writing interior `OpaqueRect` + thin AA border ring ([Zed Nov 2026](https://zed.dev/blog/this-month-in-gpui-2026-11)). | `compute_opaque_rrect_core_q6` automatically splits any `alpha == 255` `RoundedQuad` with a solid opaque fill (never a gradient or a translucent stop) and wider than `2 * (max(r_max, widest border) + 1px)` into a front-to-back depth/occlusion-culling `OpaqueRect` plus an AA ring! |
-| **3. Public-Domain Slug 2026 / `hb-gpu` On-GPU Curves + Epoch-Pinned CPU Atlas** | US Patent `10,373,352` was dedicated to the public on March 17, 2026: its owner states that a terminal disclaimer (USPTO form SB/43) was filed for the rest of the term, and published the reference shaders under the MIT licence at `github.com/EricLengyel/Slug` ([author's post](https://terathon.com/blog/decade-slug.html), [Hackaday](https://hackaday.com/2026/03/20/slug-algorithm-for-on-gpu-rendering-of-fonts-with-bezier-curves-now-in-public-domain/)). Before the Slug tier ships, `WP-RGUI-34` records the disclaimer as it appears in the USPTO file for the patent, since the post is the owner's statement and not the record; HarfBuzz `14.x` `hb-gpu` proved resolution-independent zoom/transform text (`Draw` + `Paint` with runtime `fg_color` uniform) while Zed cut vector path time `19.7 ms -> 3.8 ms`. | `npkrender-gui` negotiates `GlyphEncoding` via `BackendCaps`: `npkrender-gpu` draws **Slug 2026** curve/band blobs for scalable vector glyphs & paths (plus cached `R8Unorm`/LCD pages for small sizes), while `npkrender-fb` uses epoch-pinned (`slot_epoch + 1 < curr_epoch`) `ftgrays` + `COLRv1` atlas pages. |
+| **3. Public-Domain Slug 2026 / `hb-gpu` On-GPU Curves + Epoch-Pinned CPU Atlas** | US Patent `10,373,352` was dedicated to the public on March 17, 2026: its owner states that a terminal disclaimer (USPTO form SB/43) was filed for the rest of the term, and published the reference shaders under the MIT licence at `github.com/EricLengyel/Slug` ([author's post](https://terathon.com/blog/decade-slug.html), [Hackaday](https://hackaday.com/2026/03/20/slug-algorithm-for-on-gpu-rendering-of-fonts-with-bezier-curves-now-in-public-domain/)). Before the Slug tier ships, `WP-RGUI-34` records the disclaimer as it appears in the USPTO file for the patent, since the post is the owner's statement and not the record; HarfBuzz `14.x` `hb-gpu` proved resolution-independent zoom/transform text (`Draw` + `Paint` with runtime `fg_color` uniform) while Zed cut vector path time `19.7 ms -> 3.8 ms`. | `npkrender-scene` negotiates `GlyphEncoding` via `BackendCaps`: `npkrender-gpu` draws **Slug 2026** curve/band blobs for scalable vector glyphs & paths (plus cached `R8Unorm`/LCD pages for small sizes), while `npkrender-fb` uses epoch-pinned (`slot_epoch + 1 < curr_epoch`) `ftgrays` + `COLRv1` atlas pages. |
 | **4. Seam-Free Fractional HiDPI Edge Snapping (`scale_120`)** | Wayland `wp_fractional_scale_v1` (`scale / 120`, e.g., `150 = 1.25x`, `180 = 1.5x`) causes 1-pixel seams and blurry borders when logical positions and widths are rounded independently ([Fractional Scale v1](https://wayland.app/protocols/fractional-scale-v1)). | `snap_physical_span_120` maps logical `Q26.6` `[pos, pos + len]` to physical edges `start_px = round(pos * scale_120 / 7680)` and `end_px = round((pos + len) * scale_120 / 7680)`—guaranteeing `tile_a.end_px == tile_b.start_px` identically! |
 | **5. Time-Parameterized Transforms (`TimedTransform`)** | Rebuilding the scene every frame to animate `200` SVGs burned 21% CPU in `gpui` until `TimedTransformation` dropped it to 6% ([Zed Nov 2026](https://zed.dev/blog/this-month-in-gpui-2026-11)). | `SceneIR` supports `TimedTransformId` slots evaluated at submit time (`t_ns`), letting animated spinners, carets, and smooth-scroll offsets update in `O(1)` without rebuilding `SceneIR`! |
 
@@ -76,7 +78,7 @@ The core is clipped to the pre-intersected scissor before it is emitted. Layers 
     child process (EGpuLost)                  (wl_shm / MIT-SHM / DRM dumb / fbdev)
 ```
 
-1. **Authoritative CPU `AssetLedger`**: Whenever `npkgui` registers an image (`npkimg` `ImageBuffer` or compressed bytes) or font (`npktext-shape` `FontRef`), `npkrender-gui` assigns a backend-independent generation-counted `RenderImageId` / `RenderFontId` in `AssetLedger`, tracking `uploaded_backend_epoch: int64` per asset.
+1. **Authoritative CPU `AssetLedger`**: Whenever `npkgui` registers an image (`npkimg` `ImageBuffer` or compressed bytes) or font (`npktext-shape` `FontRef`), `npkrender-scene` assigns a backend-independent generation-counted `RenderImageId` / `RenderFontId` in `AssetLedger`, tracking `uploaded_backend_epoch: int64` per asset.
 2. **Fault Interception & Atomic Swap**: If a call into `GpuBackend` returns `RenderErr.BackendLost` (`npkrender-gpu`'s `EGpuLost`; its `GpuFaultReport` goes into the `FailoverEvent`):
    - `BackendSupervisor` shuts the lost renderer down (`gpu_shutdown`, which reaps the driver process), increments `backend_epoch` (`E -> E + 1`), increments `gpu_fault_count`, and transitions `active_backend = BACKEND_FRAMEBUFFER` (tripping `circuit_locked_fb = true` permanently for the session once `gpu_fault_count >= 3`). While the breaker is open but not locked, the cooldown probe may bring a new GPU renderer up (item 3) and switch back to `GpuBackend`; that switch increments `backend_epoch` as well, because a new driver process holds none of the ledger's assets.
    - `FramebufferBackend` attaches to the surface's shared-memory / KMS scanout transport (`wl_shm` on Wayland, `MIT-SHM` on X11, dumb-buffer KMS on TTY, or `HeadlessTarget`).
@@ -143,15 +145,15 @@ renderer_relay_caps / _submit / _poll / _readback_planes      the decode relay o
 
 ## 4. Repository Layout & Frozen 12-Port Contract (`PORT-RGUI-01..12`)
 
-Aligning directly with `research/`, `roadmap/`, and `src/` in `shaglama/npkrender-gui` (`c3dab1e`):
+Aligning directly with `research/`, `roadmap/`, and `src/` in `shaglama/npkrender-scene` (`c3dab1e`):
 
 ```
-npkrender-gui/
+npkrender-scene/
 ├── LICENSE                                  # Existing Apache-2.0 (commit c3dab1e)
 ├── README.md                                # Unified renderer API, backend matrix & hot-failover architecture
 ├── nitpick.toml                             # Dependencies: npkrender-gpu, npkrender-fb, npkimg, npktext-shape, npksvg, npkcompress (npkvulkan only under integration/)
 ├── research/
-│   ├── NPKRENDER-GUI-MASTER-BLUEPRINT.md    # This master blueprint
+│   ├── NPKRENDER-SCENE-MASTER-BLUEPRINT.md  # This master blueprint
 │   └── NPKRENDER-INTEGRATION-BLUEPRINT.md   # 8-repository rendering integration blueprint (WP-RINT-*)
 ├── roadmap/
 │   └── MILESTONES.md                        # Track A..F parallel execution checklist & parity tolerances
@@ -208,7 +210,7 @@ npkrender-gui/
 
 | Port ID | Module Path | Exported Contracts | Consumers |
 | :--- | :--- | :--- | :--- |
-| **`PORT-RGUI-01`** | `src/contracts/ids_caps.npk` | `RenderImageId`, `RenderFontId`, `RenderSurfaceId`, `BackendKind`, `BackendCaps`, `trait:SurfaceTransport`, `TransportCaps` (`NativeSurfaceHandle`), `PresentBuffer`, the `Q26.6` / `Q16.16` geometry and colour types (`PointQ26_6`, `RectQ26_6`, `RectPx`, `AffineQ16`, `ColorSrgb8`, `ColorLinearQ16`; `npkgui`'s `PORT-GUI-01` re-exports these and defines none of its own), `PhysSpanPx`, `snap_physical_span_120` | All `npkrender-gui` modules & `npkgui` |
+| **`PORT-RGUI-01`** | `src/contracts/ids_caps.npk` | `RenderImageId`, `RenderFontId`, `RenderSurfaceId`, `BackendKind`, `BackendCaps`, `trait:SurfaceTransport`, `TransportCaps` (`NativeSurfaceHandle`), `PresentBuffer`, the `Q26.6` / `Q16.16` geometry and colour types (`PointQ26_6`, `RectQ26_6`, `RectPx`, `AffineQ16`, `ColorSrgb8`, `ColorLinearQ16`; `npkgui`'s `PORT-GUI-01` re-exports these and defines none of its own), `PhysSpanPx`, `snap_physical_span_120` | All `npkrender-scene` modules & `npkgui` |
 | **`PORT-RGUI-02`** | `src/contracts/scene_ir.npk` | `SceneIR`, `SceneCmd` (with `node_id`, and with `CustomShader`), `PaintSpec` (with the gradient affine and focal point), `RRectSplitQ6`, `compute_opaque_rrect_core_q6`, `TimedTransform`, `ExternalSurface` | `PORT-RGUI-03..11`, `npkgui` |
 | **`PORT-RGUI-03`** | `src/scene/scene_builder.npk` | `SceneBuilder`, `push_rect`, `push_rrect`, `push_shadow`, `push_glyph_run`, `push_path`, `push_image`, `push_clip`, `diff_scene_damage` | `npkgui` paint phase |
 | **`PORT-RGUI-04`** | `src/scene/bounds_rtree.npk` | `BoundsTree`, `BatchPlan`, `compile_draw_batches` | `PORT-RGUI-08`, `PORT-RGUI-09` |
@@ -273,7 +275,7 @@ After Phase 0 (`WP-RGUI-01..02`), **7 parallel worker seats (`Track A..G`)** exe
 
 Timing gates are measured at `-O2` on the reference machine and scene recorded in `roadmap/PERF-BASELINE.md` (CPU model, governor, resolution; written by `WP-RGUI-26`), and each is also stored there as a ratio to a baseline run of the same binary, so CI on other hardware fails on a regression of more than `25%` against its own baseline rather than on an absolute number it cannot reproduce.
 
-1. **`AT-RGUI-01` (Zero-Wildx & Pointer-Free `SceneIR`)**: 100% of `npkrender-gui` compiles under `npkc --extra-picky=no-wildx` with zero raw pointers inside `SceneIR` and zero `DEF-235` banned keywords.
+1. **`AT-RGUI-01` (Zero-Wildx & Pointer-Free `SceneIR`)**: 100% of `npkrender-scene` compiles under `npkc --extra-picky=no-wildx` with zero raw pointers inside `SceneIR` and zero `DEF-235` banned keywords.
 2. **`AT-RGUI-02` (Zero-Seam Fractional HiDPI Snapping)**: Across every `scale_120` in `60..480` (`0.5x..4.0x`), adjacent logical tiles `[0, L]` and `[L, 2L]` satisfy `snap(0, L).end_px == snap(L, L).start_px` with `0` 1-pixel gaps or overlaps.
 3. **`AT-RGUI-03` (NIKOS Formal Soundness `SAFE`)**: Core edge snapping, rounded-rect opaque splitting, and failover state-machine functions pass `SROA -> ikos-pp -> ikos-analyzer` with `0` errors and `0` warnings (`SAFE`).
 4. **`AT-RGUI-04` (CPU Pre-Clipped Scissor Invariant)**: Nested `PushClip` rectangles are pre-intersected on CPU; empty (`w <= 0 || h <= 0`) clipped subtrees emit `0` commands into `SceneIR`.
@@ -311,7 +313,7 @@ Timing gates are measured at `-O2` on the reference machine and scene recorded i
 
 ## 7. Live-Verified Phase-0 Nitpick Seed (`npkc --extra-picky=no-wildx` + NIKOS `SAFE`)
 
-This repository has three seeds. `src/seed/npkrender_gui_seed.npk` is below. `src/seed/npkrender_integration_seed.npk` is in the integration blueprint. `src/seed/npkrender_glyph_seed.npk` states the five glyph contracts of section 3.4 (`pack_glyph_cache_key`, `can_evict_atlas_slot`, `design_yup_to_screen_q6`, `winding_area_to_r8`, `slug_calc_root_code`) and the variation-coordinate rule; it moved here from `npkgui` with the rasterizer work, gained `quantize_var_coord_f2dot14`, and is not repeated in this document; its `slug_calc_root_code` is a copy of the contract in `npkrender-gpu`'s seed (`124` NIKOS checks: `82` ok, `42` unreachable).
+This repository has three seeds. `src/seed/npkrender_scene_seed.npk` is below. `src/seed/npkrender_integration_seed.npk` is in the integration blueprint. `src/seed/npkrender_glyph_seed.npk` states the five glyph contracts of section 3.4 (`pack_glyph_cache_key`, `can_evict_atlas_slot`, `design_yup_to_screen_q6`, `winding_area_to_r8`, `slug_calc_root_code`) and the variation-coordinate rule; it moved here from `npkgui` with the rasterizer work, gained `quantize_var_coord_f2dot14`, and is not repeated in this document; its `slug_calc_root_code` is a copy of the contract in `npkrender-gpu`'s seed (`124` NIKOS checks: `82` ok, `42` unreachable).
 
 The seed below also carries `solve_flex_row_2_q6` and `resolve_scrollbar_visible`. Those are toolkit layout contracts owned by `npkgui` (`PORT-TK-05`); they are in this seed only because it was written for both repositories, and no module of this library implements or exports them. `npkgui`'s own seed has a `snap_physical_span_120` that takes whole logical pixels; the one in this seed, on `Q26.6`, is the port (`PORT-RGUI-01`), and for whole-pixel input the two agree.
 
@@ -320,8 +322,8 @@ Compiled and formally verified live on **2026-12-27**:
 - **NIKOS (`opt SROA` -> `ikos-pp -opt=basic` -> `ikos-analyzer -d=var-pack-dbm-congruence -a=boa -a=dbz -a=nullity -a=prover`)** -> **`182` checks: `114` ok, `68` unreachable, `0` errors, `0` warnings**. This covers the calls the harness makes with fixed arguments, not every input, and NIKOS does not model Nitpick traps such as `IntOverflow`; discharge `npkc --obligations` for those.
 
 ```nitpick
-// Phase-0 Executable Seed & NIKOS Formal Soundness Harness for npkrender-gui & npkgui (shaglama/npkrender-gui & shaglama/npkgui).
-mod:npkrender_gui_seed;
+// Phase-0 Executable Seed & NIKOS Formal Soundness Harness for npkrender-scene & npkgui (shaglama/npkrender-scene & shaglama/npkgui).
+mod:npkrender_scene_seed;
 
 pub fixed int64:BACKEND_GPU         = 1i64;
 pub fixed int64:BACKEND_FRAMEBUFFER = 2i64;
@@ -351,7 +353,7 @@ pub func:snap_physical_span_120 = PhysSpanPx(int64:pos_log_q6, int64:len_log_q6,
     pass PhysSpanPx{ start_px: s_px, end_px: e_px, size_px: sz };
 };
 
-// 2. `npkrender-gui` Atomic `GPU -> Framebuffer` Hot-Failover & Circuit-Breaker Supervisor (`D-149` fault isolation).
+// 2. `npkrender-scene` Atomic `GPU -> Framebuffer` Hot-Failover & Circuit-Breaker Supervisor (`D-149` fault isolation).
 #[derive(Copy)]
 pub struct:BackendSupervisor = {
     int64:active_backend;

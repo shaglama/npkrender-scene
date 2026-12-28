@@ -1,4 +1,4 @@
-// Phase-0 Executable Seed & NIKOS Formal Soundness Harness for 8-Repo Rendering Integration (npkvulkan + npkrender-gpu + npkrender-fb + npkrender-gui + foundations).
+// Phase-0 Executable Seed & NIKOS Formal Soundness Harness for 8-Repo Rendering Integration (npkvulkan + npkrender-gpu + npkrender-fb + npkrender-scene + foundations).
 mod:npkrender_integration_seed;
 
 pub fixed uint32:PSO_CACHE_MAGIC_NPK = 1313885008u32; // "NPKP" = 0x4E504B50

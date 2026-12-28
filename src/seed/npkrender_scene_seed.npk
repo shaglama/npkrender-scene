@@ -1,5 +1,5 @@
-// Phase-0 Executable Seed & NIKOS Formal Soundness Harness for npkrender-gui & npkgui (shaglama/npkrender-gui & shaglama/npkgui).
-mod:npkrender_gui_seed;
+// Phase-0 Executable Seed & NIKOS Formal Soundness Harness for npkrender-scene & npkgui (shaglama/npkrender-scene & shaglama/npkgui).
+mod:npkrender_scene_seed;
 
 pub fixed int64:BACKEND_GPU         = 1i64;
 pub fixed int64:BACKEND_FRAMEBUFFER = 2i64;
@@ -29,7 +29,7 @@ pub func:snap_physical_span_120 = PhysSpanPx(int64:pos_log_q6, int64:len_log_q6,
     pass PhysSpanPx{ start_px: s_px, end_px: e_px, size_px: sz };
 };
 
-// 2. `npkrender-gui` Atomic `GPU -> Framebuffer` Hot-Failover & Circuit-Breaker Supervisor (`D-149` fault isolation).
+// 2. `npkrender-scene` Atomic `GPU -> Framebuffer` Hot-Failover & Circuit-Breaker Supervisor (`D-149` fault isolation).
 #[derive(Copy)]
 pub struct:BackendSupervisor = {
     int64:active_backend;

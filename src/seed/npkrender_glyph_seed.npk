@@ -1,4 +1,4 @@
-// Phase-0 Executable Seed & NIKOS Soundness Harness for the npkrender-gui glyph pipeline (src/glyph/, PORT-RGUI-06).
+// Phase-0 Executable Seed & NIKOS Soundness Harness for the npkrender-scene glyph pipeline (src/glyph/, PORT-RGUI-06).
 // These contracts were first written in npkgui's font seed; they moved here with the rasterizer (WP-RGUI-29..36).
 mod:npkrender_glyph_seed;
 

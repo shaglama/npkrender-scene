@@ -1,11 +1,11 @@
-# npkrender_gui -- the manifest.
+# npkrender_scene -- the manifest.
 #
 # The schema is the compiler's (nitpick meta/specs/BUILD_REFERENCE.md section 1): a key it does not list is refused by name.
 # `npkg` cannot build a library yet, so `scripts/verify_seed.sh` invokes npkc, llc, opt and ld.lld itself, with
 # `--extra-picky=no-wildx` on every compile.
 
 [project]
-name        = "npkrender_gui"
+name        = "npkrender_scene"
 version     = "0.1.0"
 description = "Scene layer over npkrender-gpu and npkrender-fb: SceneIR, batching, glyph and asset caches, sub-frame GPU->FB failover"
 authors     = ["Randy"]
@@ -13,8 +13,8 @@ target      = "library"
 
 # `entry` is the Phase-0 seed until the first work package that lands real source replaces it: an entry must exist.
 [build]
-entry     = "src/seed/npkrender_gui_seed.npk"
-output    = "build/npkrender_gui_seed"
+entry     = "src/seed/npkrender_scene_seed.npk"
+output    = "build/npkrender_scene_seed"
 opt-level = 0
 
 # The toolchain is a build input, pinned to the compiler's own pin. `triple` and `datalayout` are the compiler's strings.

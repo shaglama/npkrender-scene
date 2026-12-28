@@ -1,1 +1,1 @@
-NPKRender-GUI -- GUI Rendering Library in Nitpick
+NPKRender-Scene -- Scene Rendering Library in Nitpick
