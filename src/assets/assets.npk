@@ -1,0 +1,244 @@
+mod:assets;
+
+// All that scenes draw from, whoever draws them: fonts, pictures, and what has been made of both. It stays when a renderer is lost.
+use "../contracts/geometry.npk".*;
+use "../contracts/scene.npk".*;
+use "../scene/frame_view.npk".*;
+use "../scene/outline_words.npk".*;
+use "../glyph/glyph_cache.npk".*;
+use "../glyph/glyph_outline.npk".{GlyphLines, read_outline, embolden, units_of_font};
+use "../glyph/color_glyph.npk".{is_color_glyph};
+use "../glyph/slug_packer.npk".*;
+use "./atlas.npk".*;
+use "./ink.npk".*;
+use "./keys.npk".*;
+use "./pictures.npk".*;
+use "./shape_cache.npk".*;
+use "./streams.npk".*;
+use "./shaders.npk".*;
+use "./supplies.npk".*;
+use "./small_canvas.npk".*;
+use "./turned_shadow.npk".*;
+use "../scene/scene_builder.npk".{new_scene};
+use "../scene/gradient_shapes.npk".{length_of};
+use "../../../npktext-shape/src/session/shape_session.npk".{ShapeSession, session_init};
+use "../../../npktext-shape/src/contracts/ot_types.npk".{DEFAULT_SHAPE_LIMITS};
+
+#[derive(Copy)]
+pub struct:AssetLimits = { int64:atlas_side; int64:atlas_bytes; int64:picture_bytes; };
+pub fixed AssetLimits:DEFAULT_ASSET_LIMITS = AssetLimits{ atlas_side: 1024i64, atlas_bytes: 268435456i64, picture_bytes: 536870912i64 };
+
+pub struct:Assets = {
+    ShapeSession:fonts;             // npktext-shape's: open fonts in it, and shape with it
+    Pictures:pictures;
+    Atlas:atlas;
+    GlyphCache:glyphs;
+    ShapeCache:shapes;
+    Ink:ink;
+    SlugPages:slugs;
+    List<int32>:words;
+    Streams:streams;
+    Shaders:shaders;
+    SmallCanvas:canvas;
+    TurnedShadows:shadows;
+};
+pub func:new_assets = Assets(AssetLimits:l) never fails {
+    pass Assets{ fonts: raw session_init(DEFAULT_SHAPE_LIMITS), pictures: raw new_pictures(l.picture_bytes), atlas: raw new_atlas(raw higher_of(l.atlas_side, 1024i64), l.atlas_bytes), glyphs: raw glyph_cache(),
+                 shapes: raw shape_cache(), ink: raw new_ink(), slugs: raw slug_pages(), words: raw list_init::<int32>(64i64), streams: raw new_streams(), shaders: raw new_shaders(), canvas: raw small_canvas(), shadows: raw turned_shadows(raw new_scene()) };
+};
+
+func:supply_glyphs = NIL(Assets->:a, Scene->:s, SceneCmd->:c, SlotNow:n, PixelBox:seen, bool:upright, Supplies->:u) never fails {
+    GlyphWish:w = GlyphWish{ font: c.font, size: c.size, color: c.color, stripes: c.stripes, bold: c.bold, slanted: c.slanted };
+    bool:between_pixels = (c.size <= BETWEEN_PIXELS_UP_TO);
+    if (!(raw only_moves(n.m))) { drop supply_turned_glyphs(a, s, c, n.m, seen, @w, upright, u); pass NIL; }
+    if (c.size > LARGEST_KEPT) { drop supply_turned_glyphs(a, s, c, AS_IT_IS, seen, @w, true, u); pass NIL; }
+    int64:i = 0i64;
+    while (i < c.count) decreases (c.count - i) {
+        SceneGlyph:g = s.glyphs[c.from + i];
+        i = i + 1i64;
+        // The nearest quarter of a pixel
+        int64:quarters = is (between_pixels) : ((g.x => int64) + 8i64) >> 4i64 : (((g.x => int64) + 32i64) >> 6i64) << 2i64;
+        int64:x = quarters >> 2i64;
+        int64:y = (g.y => int64) >> 6i64;
+        // What is far outside isn't worth looking for
+        if ((x > seen.x1 + 4096i64) || (x < seen.x0 - 4096i64)) { continue; }
+        GlyphSpot:q = raw find_glyph(@a.glyphs, @a.ink, @a.atlas, @a.fonts, g.glyph, quarters & 3i64, @w);
+        if (q.form == GlyphForm.Blank) { continue; }
+        PixelBox:b = PixelBox{ x0: x + q.left, y0: y + q.top, x1: x + q.left + q.spot.w, y1: y + q.top + q.spot.h };
+        if (raw boxes_meet(b, seen)) { drop put_blit(u, @a.atlas, q.spot, b.x0, b.y0); }
+    }
+    pass NIL;
+};
+// Text that turns or grows, or is very large, is drawn from its outlines, once for each moment; or by a device, which does that itself (slug_packer.npk). Glyphs with colours are turned as pictures.
+func:supply_turned_glyphs = NIL(Assets->:a, Scene->:s, SceneCmd->:c, Transform:m, PixelBox:seen, GlyphWish->:w, bool:upright, Supplies->:u) never fails {
+    int64:i = 0i64;
+    while (i < c.count) decreases (c.count - i) {
+        SceneGlyph:g = s.glyphs[c.from + i];
+        i = i + 1i64;
+        PlacedSpot:p = NOT_SEEN;
+        if (raw is_color_glyph(@a.fonts, c.font, g.glyph)) { p = raw find_turned_colours(@a.glyphs, @a.ink, @a.atlas, @a.fonts, g.glyph, w, g.x => int64, g.y => int64, m, seen); }
+        if ((!p.seen) && upright) { p = raw find_turned_glyph(@a.glyphs, @a.shapes, @a.atlas, @a.fonts, g.glyph, c.font, c.size, c.bold, c.slanted, g.x => int64, g.y => int64, m, seen); }
+        if (p.seen) { drop put_blit(u, @a.atlas, p.spot, p.x, p.y); }
+    }
+    pass NIL;
+};
+// Where the curves of a glyph are, for a device that draws it from them.
+pub func:curves_of = SlugSpot(Assets->:a, int64:font, uint32:glyph, bool:bold) never fails {
+    uint64:one = raw key_two(KEY_START, font, glyph => int64);
+    uint64:two = raw key_two(27182818284590u64, glyph => int64, (2i64 * font) + (is (bold) : 1i64 : 0i64));
+    FoundSlug:f = raw find_slug(@a.slugs, one, two ^ (is (bold) : 1u64 : 0u64));
+    if (f.known) { pass f.spot; }
+    drop list_clear(@a.glyphs.lines.words);
+    int64:units = raw units_of_font(@a.fonts, font);
+    if (units > 0i64) {
+        if (!(raw is_color_glyph(@a.fonts, font, glyph))) {
+            discard(raw read_outline(@a.fonts, font, glyph, @a.glyphs.lines));
+            if (bold) { drop embolden(@a.glyphs.lines, (64i64 * units) / 24i64); }
+        }
+    }
+    pass (raw pack_outline(@a.slugs, one, two ^ (is (bold) : 1u64 : 0u64), @a.glyphs.lines));
+};
+func:pack_outline = SlugSpot(SlugPages->:slugs, uint64:a, uint64:b, GlyphLines->:l) never fails { pass (raw pack_slug(slugs, a, b, l.words[0i64...l.words.count])); };
+
+// A rectangle that turns, for a renderer that has only upright ones: an outline for what fills it, and one for its border.
+func:supply_turned_quad = NIL(List<int32>->:words, ShapeCache->:shapes, Atlas->:atlas, SceneCmd->:c, SlotNow:n, PixelBox:seen, Supplies->:u) never fails {
+    drop list_clear(words);
+    // Under an opaque border it ends in the middle of that: nothing of it shines through at the edge
+    bool:under = ((c.border_color >> 24u32) == 255u32) && (n.opacity == 255i64);
+    int64:t = is (under) : c.border.top / 2i64 : 0i64;
+    int64:r = is (under) : c.border.right / 2i64 : 0i64;
+    int64:b = is (under) : c.border.bottom / 2i64 : 0i64;
+    int64:l = is (under) : c.border.left / 2i64 : 0i64;
+    drop round_box_outline(words, BoxQ6{ x0: c.box.x0 + l, y0: c.box.y0 + t, x1: c.box.x1 - r, y1: c.box.y1 - b }, Corners{
+        top_left: raw higher_of(c.radii.top_left - (raw higher_of(t, l)), 0i64), top_right: raw higher_of(c.radii.top_right - (raw higher_of(t, r)), 0i64),
+        bottom_right: raw higher_of(c.radii.bottom_right - (raw higher_of(b, r)), 0i64), bottom_left: raw higher_of(c.radii.bottom_left - (raw higher_of(b, l)), 0i64) });
+    fixed int32[]:around = (<-words)[0i64...(<-words).count];
+    if ((c.gradient < 0i64) && (c.color == 0u32)) { pass NIL; }
+    int64:before = u.blits.count;
+    drop supply_outline(shapes, atlas, around, raw key_of_words(KEY_START, around), false, IN_64THS, n, seen, u);
+    // What comes first is what fills it, even if that can't be seen
+    if (u.blits.count == before) { drop list_push(@u.blits, NO_BLIT); }
+    pass NIL;
+};
+func:supply_turned_border = NIL(List<int32>->:words, ShapeCache->:shapes, Atlas->:atlas, SceneCmd->:c, SlotNow:n, PixelBox:seen, Supplies->:u) never fails {
+    // The ring between both edges. Inside of a corner the radius is less by the width of the border
+    BoxQ6:e = BoxQ6{ x0: c.box.x0 + c.border.left, y0: c.box.y0 + c.border.top, x1: c.box.x1 - c.border.right, y1: c.box.y1 - c.border.bottom };
+    drop list_clear(words);
+    drop round_box_outline(words, c.box, c.radii);
+    drop round_box_outline(words, e, Corners{
+        top_left: raw higher_of(c.radii.top_left - (raw higher_of(c.border.top, c.border.left)), 0i64), top_right: raw higher_of(c.radii.top_right - (raw higher_of(c.border.top, c.border.right)), 0i64),
+        bottom_right: raw higher_of(c.radii.bottom_right - (raw higher_of(c.border.bottom, c.border.right)), 0i64), bottom_left: raw higher_of(c.radii.bottom_left - (raw higher_of(c.border.bottom, c.border.left)), 0i64) });
+    fixed int32[]:ring = (<-words)[0i64...(<-words).count];
+    drop supply_outline(shapes, atlas, ring, raw key_of_words(KEY_START, ring), true, IN_64THS, n, seen, u);
+    pass NIL;
+};
+
+// What a command shows, as a picture: a stream is one, too, and a widget has one for renderers that can't run its shader.
+func:wish_of = PictureWish(Assets->:a, SceneCmd->:c) never fails {
+    PictureWish:w = PictureWish{ picture: PictureId{ id: c.thing }, from_x0: c.source_x0, from_y0: c.source_y0, from_x1: c.source_x1, from_y1: c.source_y1, smooth: c.smooth, cover: c.tinted };
+    if (c.kind == SceneKind.Widget) { w.picture.id = c.fallback; w.smooth = true; }
+    if (c.kind == SceneKind.Stream) {
+        w.picture = raw stream_picture(@a.streams, @a.pictures, StreamId{ id: c.thing });
+        // Parts of a stream are given as if it were 65,536 pixels wide and high
+        PictureInfo:q = raw picture_info(@a.pictures, w.picture);
+        w.from_x0 = c.source_x0 * q.width;
+        w.from_x1 = c.source_x1 * q.width;
+        w.from_y0 = c.source_y0 * q.height;
+        w.from_y1 = c.source_y1 * q.height;
+    }
+    pass w;
+};
+func:turned_picture = PlacedSpot(List<int32>->:words, Pictures->:pictures, Atlas->:atlas, Ink->:ink, PictureWish:w, BoxQ6:box, Corners:radii, Transform:m, PixelBox:seen) never fails {
+    drop list_clear(words);
+    drop round_box_outline(words, box, radii);
+    pass (raw turn_picture(pictures, atlas, ink, w, box, (<-words)[0i64...(<-words).count], m, seen));
+};
+func:supply_picture = NIL(Assets->:a, PictureWish:w, BoxQ6:box, Corners:radii, SlotNow:n, PixelBox:seen, Supplies->:u) never fails {
+    PlacedSpot:p = NOT_SEEN;
+    if (raw only_moves(n.m)) { p = raw find_picture(@a.pictures, @a.atlas, w, raw pixels_around(box), raw moved_seen(seen, n)); }
+    else { p = raw turned_picture(@a.words, @a.pictures, @a.atlas, @a.ink, w, box, radii, n.m, seen); }
+    if (p.seen) { drop put_blit(u, @a.atlas, p.spot, p.x, p.y); }
+    pass NIL;
+};
+
+// For a renderer that makes any size and turn of a picture by itself. Small ones are made here all the same: many of them share a page then.
+func:supply_whole_picture = NIL(Assets->:a, SceneCmd->:c, SlotNow:n, Supplies->:u) never fails {
+    // How large its sides are on the target
+    int64:w = raw size_after(n.m.xx, n.m.xy, c.box.x1 - c.box.x0);
+    int64:h = raw size_after(n.m.yx, n.m.yy, c.box.y1 - c.box.y0);
+    PictureWish:want = raw wish_of(a, c);
+    PictureInfo:q = raw picture_info(@a.pictures, want.picture);
+    PlacedSpot:p = raw find_whole(@a.pictures, @a.atlas, want, w, h);
+    if (!p.seen) { pass NIL; }
+    want = raw whole_if_none(want, q.width, q.height);
+    // The page may have a smaller level of it
+    drop put_whole(u, p.spot.page, (want.from_x0 * p.spot.w) / q.width, (want.from_y0 * p.spot.h) / q.height, (want.from_x1 * p.spot.w) / q.width, (want.from_y1 * p.spot.h) / q.height);
+    pass NIL;
+};
+func:size_after = int64(int64:x, int64:y, int64:side_q6) pure never fails {
+    int64:n = raw length_of(x >> 10i64, y >> 10i64);                    // 22 fractional bits
+    pass (raw between((((n => int128) * (side_q6 => int128)) >> 28i128) =>! int64, 1i64, 32768i64));
+};
+fixed int64:LARGEST_COPIED = 256i64;
+func:is_copied = bool(SceneCmd->:c, SlotNow:n) never fails {
+    pass (c.tinted || ((raw only_moves(n.m)) && (c.box.x1 - c.box.x0 <= LARGEST_COPIED << 6i64) && (c.box.y1 - c.box.y0 <= LARGEST_COPIED << 6i64)));
+};
+
+pub func:is_video = bool(Assets->:a, SceneCmd->:c) never fails {
+    int64:i = raw stream_slot(@a.streams, StreamId{ id: c.thing });
+    pass ((a.streams.list[i].format == StreamFormat.Nv12) || (a.streams.list[i].format == StreamFormat.P010));
+};
+// How often what a command shows has changed. Of a widget it is odd when the device draws it with its shader.
+pub func:turn_of = int64(Assets->:a, SceneCmd->:c, fixed bool[]:ready) never fails {
+    pick (c.kind) {
+        (SceneKind.Picture) { pass (raw picture_info(@a.pictures, PictureId{ id: c.thing })).turn + 1i64; },
+        (SceneKind.Stream) { pass a.streams.list[raw stream_slot(@a.streams, StreamId{ id: c.thing })].turn + 1i64; },
+        (SceneKind.Widget) {
+            int64:i = raw shader_slot(@a.shaders, ShaderId{ id: c.thing });
+            bool:there = false;
+            if ((i > 0i64) && (i < ready.len)) { there = (ready[i] && (a.shaders.list[i].params_bytes == c.count)); }
+            pass (4i64 * (a.shaders.list[i].turn + (raw picture_info(@a.pictures, PictureId{ id: c.fallback })).turn)) + 2i64 + (is (there) : 1i64 : 0i64);
+        },
+        (*) { pass 0i64; }
+    }
+};
+func:is_drawn_there = bool(FrameView->:v, int64:i) never fails { pass is (i < v.turns.count) : ((v.turns[i] & 1i64) == 1i64) : false; };
+
+// Makes everything that a frame needs. `upright` when the renderer has only rectangles that don't turn, and takes pictures only pixel by pixel, as npkrender-fb does.
+pub func:supply_frame = NIL(Assets->:a, Scene->:s, FrameView->:v, bool:upright, Supplies->:u) never fails {
+    drop next_atlas_frame(@a.atlas);
+    if (!upright) { drop slug_make_room(@a.slugs); }
+    drop list_clear(@u.blits);
+    drop list_clear(@u.first);
+    int64:i = 0i64;
+    while (i < s.cmds.count) decreases (s.cmds.count - i) {
+        drop list_push(@u.first, u.blits.count);
+        SceneCmd->:c = @s.cmds[i];
+        PixelBox:seen = v.cmds[i].box;
+        i = i + 1i64;
+        if (raw is_nowhere(seen)) { continue; }
+        SlotNow:n = v.slots[c.slot];
+        pick (c.kind) {
+            (SceneKind.Glyphs) { drop supply_glyphs(a, s, c, n, raw moved_seen(seen, n), upright, u); },
+            (SceneKind.Shape) { drop supply_outline(@a.shapes, @a.atlas, s.outlines[c.from...(c.from + c.count)], c.outline, c.even_odd, c.matrix, n, seen, u); },
+            (SceneKind.Quad) { if (upright && (!(raw only_moves(n.m)))) {
+                drop supply_turned_quad(@a.words, @a.shapes, @a.atlas, c, n, seen, u);
+                if (c.border_color != 0u32) { drop supply_turned_border(@a.words, @a.shapes, @a.atlas, c, n, seen, u); }
+            } },
+            (SceneKind.Shadow) { if (upright && (!(raw only_moves(n.m)))) {
+                PlacedSpot:p = raw find_turned_shadow(@a.shadows, @a.canvas, @a.atlas, c, n.m, seen);
+                if (p.seen) { drop put_blit(u, @a.atlas, p.spot, p.x, p.y); }
+            } },
+            (SceneKind.Picture) { if (upright || (raw is_copied(c, n))) { drop supply_picture(a, raw wish_of(a, c), c.box, c.radii, n, seen, u); } else { drop supply_whole_picture(a, c, n, u); } },
+            (SceneKind.Stream) {
+                // A device takes the planes of a video as they are
+                if (upright) { drop supply_picture(a, raw wish_of(a, c), c.box, c.radii, n, seen, u); }
+                else if (!(raw is_video(a, c))) { drop supply_whole_picture(a, c, n, u); }
+            },
+            (SceneKind.Widget) { if ((c.fallback != 0i64) && (!(raw is_drawn_there(v, i - 1i64)))) { drop supply_picture(a, raw wish_of(a, c), c.box, c.radii, n, seen, u); } },
+            (*) { }
+        }
+    }
+    drop list_push(@u.first, u.blits.count);
+    pass NIL;
+};

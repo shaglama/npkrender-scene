@@ -1,0 +1,254 @@
+mod:fb_backend;
+
+// The renderer on the processor: npkrender-fb, for any number of surfaces, all of which draw from the same pages.
+use "../contracts/geometry.npk".*;
+use "../contracts/scene.npk".{Scene};
+use "../contracts/renderer_types.npk".*;
+use "../assets/atlas.npk".*;
+use "../assets/supplies.npk".{Supplies};
+use "../scene/frame_view.npk".{FrameView};
+use "../scene/scene_changes.npk".{Changes};
+use "./fb_lowering.npk".*;
+use "../../../npkrender-fb/src/api/npkrender_fb_api.npk".{FbRenderer, FbPages, FbPageId, FbPageFormat, FbPageResult, FbFrame, FbLease, FbTarget, FbError, FbLimits, FbQuality, FrameOutcome, HeadlessTarget, SealedShmSwapPool, ShmSlotInfo, SlotLease,
+    PixelFormat, PoolChange, DirtyRegion, DrmKmsTarget, DrmOptions, DrmFault, SysKms, RectPx, DEFAULT_FB_LIMITS, DEFAULT_DRM_OPTIONS, fb_renderer, fb_pages, fb_page_create, fb_page_write_rect, fb_page_destroy,
+    fb_render_frame, fb_forget, fb_set_quality, fb_create_headless, fb_create_shm_pool, fb_pool_acquire, fb_pool_slot, fb_pool_mark_submitted, fb_pool_mark_released, fb_pool_resize, fb_pool_retire, fb_pool_close,
+    fb_pool_fd, fb_pool_bytes, fb_open_drm_kms, fb_open_drm_kms_from_fd, fb_drm_close, fb_drm_event_fd, fb_drm_dispatch_events, fb_drm_pause, fb_drm_resume, dirty_region, add_damage, damage_everything};
+
+// The place of a surface: one of the three is in use.
+pub struct:FbSurface = {
+    bool:there;
+    SurfaceKind:kind;
+    int64:width; int64:height;
+    bool:see_through;
+    FbRenderer:r;
+    HeadlessTarget:memory;
+    SealedShmSwapPool:pool;
+    int64:screen;                       // among the screens, or -1
+};
+pub struct:FbBackend = {
+    FbLimits:limits;
+    FbPages:pages;
+    List<int64>:makes;                  // which make of each page of the atlas there is a copy of. 0 for none
+    FbLowering:lowering;
+    List<FbSurface>:surfaces;           // by the numbers that the caller gives them
+    List<DrmKmsTarget<SysKms>>:screens;
+    List<uint32>:row;
+};
+pub func:fb_backend = FbBackend() never fails {
+    FbLimits:l = DEFAULT_FB_LIMITS;
+    l.max_pages = 4096i64;
+    l.max_page_side = 16384i64;
+    l.max_nested = 128i64;
+    pass FbBackend{ limits: l, pages: raw fb_pages(l), makes: raw list_init::<int64>(8i64), lowering: raw fb_lowering(), surfaces: raw list_init::<FbSurface>(4i64), screens: raw list_init::<DrmKmsTarget<SysKms>>(1i64),
+                    row: raw list_init::<uint32>(1i64) };
+};
+
+func:format_of = PixelFormat(bool:see_through) pure never fails { pass (is (see_through) : PixelFormat.Bgra8Premul : PixelFormat.Xrgb8888); };
+func:no_surface = FbSurface(FbLimits:l) never fails {
+    pass FbSurface{ there: false, kind: SurfaceKind.Memory, width: 0i64, height: 0i64, see_through: false, r: raw fb_renderer(l), memory: raw fb_create_headless(0i64, 0i64, PixelFormat.Bgra8Premul, 0i64, l),
+                    pool: raw fb_create_shm_pool(0i64, 0i64, PixelFormat.Bgra8Premul, l), screen: -1i64 };
+};
+
+// Gives a surface a place. False when the system has none: no memory, or no such screen.
+pub func:fb_attach = bool(FbBackend->:b, int64:number, SurfaceDesc->:d) never fails {
+    while (b.surfaces.count <= number) decreases (number + 1i64 - b.surfaces.count) { drop list_push(@b.surfaces, raw no_surface(b.limits)); }
+    if (b.surfaces[number].there) { drop fb_detach(b, number); }
+    b.surfaces[number].kind = d.kind;
+    b.surfaces[number].width = d.width;
+    b.surfaces[number].height = d.height;
+    b.surfaces[number].see_through = d.see_through;
+    b.surfaces[number].screen = -1i64;
+    drop fb_forget(@b.surfaces[number].r);
+    pick (d.kind) {
+        (SurfaceKind.Memory) {
+            b.surfaces[number].memory = raw fb_create_headless(d.width, d.height, raw format_of(d.see_through), 0i64, b.limits);
+            b.surfaces[number].there = (b.surfaces[number].memory.desc.width > 0i64);
+        },
+        (SurfaceKind.Shared) {
+            b.surfaces[number].pool = raw fb_create_shm_pool(d.width, d.height, raw format_of(d.see_through), b.limits);
+            b.surfaces[number].there = (b.surfaces[number].pool.width > 0i64);
+        },
+        (SurfaceKind.Screen) {
+            DrmKmsTarget<SysKms>:t = is (d.screen_fd >= 0i64) : raw fb_open_drm_kms_from_fd(d.screen_fd, DEFAULT_DRM_OPTIONS) : raw fb_open_drm_kms(d.screen_path, DEFAULT_DRM_OPTIONS);
+            if (t.fault == DrmFault.None) {
+                b.surfaces[number].width = t.width;
+                b.surfaces[number].height = t.height;
+                b.surfaces[number].there = true;
+                b.surfaces[number].screen = b.screens.count;
+            }
+            drop list_push(@b.screens, move(t));
+        }
+    }
+    pass b.surfaces[number].there;
+};
+pub func:fb_detach = NIL(FbBackend->:b, int64:number) never fails {
+    if ((number < 0i64) || (number >= b.surfaces.count)) { pass NIL; }
+    if (!b.surfaces[number].there) { pass NIL; }
+    if (b.surfaces[number].kind == SurfaceKind.Shared) { drop fb_pool_close(@b.surfaces[number].pool); }
+    if (b.surfaces[number].screen >= 0i64) { drop fb_drm_close(@b.screens[b.surfaces[number].screen]); }
+    b.surfaces[number].memory = raw fb_create_headless(0i64, 0i64, PixelFormat.Bgra8Premul, 0i64, b.limits);
+    b.surfaces[number].r = raw fb_renderer(b.limits);
+    b.surfaces[number].there = false;
+    pass NIL;
+};
+// Another size. False when there is no memory for it: the surface is as before.
+pub func:fb_resize = bool(FbBackend->:b, int64:number, int64:width, int64:height) never fails {
+    FbSurface->:s = @b.surfaces[number];
+    if (s.kind == SurfaceKind.Memory) {
+        HeadlessTarget:t = raw fb_create_headless(width, height, raw format_of(s.see_through), 0i64, b.limits);
+        if (t.desc.width == 0i64) { pass false; }
+        s.memory = move(t);
+    }
+    if (s.kind == SurfaceKind.Shared) { if ((raw fb_pool_resize(@s.pool, width, height)) == PoolChange.Refused) { pass false; } }
+    if (s.kind == SurfaceKind.Screen) { pass ((width == s.width) && (height == s.height)); }
+    s.width = width;
+    s.height = height;
+    pass true;
+};
+
+// --- Pages
+
+func:page_format = FbPageFormat(AtlasFormat:f) pure never fails { pass (is (f == AtlasFormat.Cover) : FbPageFormat.R8Unorm : (is (f == AtlasFormat.Stripes) : FbPageFormat.LcdBgra8 : FbPageFormat.Bgra8Premul)); };
+
+// Brings the pages that this frame draws from up to date. False when there was no room for one: what is on it isn't drawn.
+func:bring_pages = bool(FbBackend->:b, Atlas->:a) never fails {
+    bool:all = true;
+    int64:i = 0i64;
+    while (i < a.pages.count) decreases (a.pages.count - i) {
+        if (b.makes.count == i) { drop list_push(@b.makes, 0i64); drop list_push(@b.lowering.pages, 0i64); }
+        int64:make = is (a.pages[i].bytes.len == 0i64) : 0i64 : a.pages[i].make;
+        if ((b.makes[i] != 0i64) && (b.makes[i] != make)) {
+            discard(raw fb_page_destroy(@b.pages, FbPageId{ id: b.lowering.pages[i] }));
+            b.makes[i] = 0i64;
+            b.lowering.pages[i] = 0i64;
+        }
+        if ((make != 0i64) && (a.pages[i].used == a.frame)) {
+            if (b.makes[i] == 0i64) {
+                FbPageResult:p = raw fb_page_create(@b.pages, raw page_format(a.pages[i].format), a.pages[i].width, a.pages[i].height);
+                if (p.err == FbError.None) { b.makes[i] = make; b.lowering.pages[i] = p.page.id; drop atlas_owes_all(a, i, 0i64); } else { all = false; }
+            }
+            PixelBox:late = raw atlas_owes(a, i, 0i64);
+            if ((b.makes[i] != 0i64) && (!(raw is_nowhere(late)))) {
+                int64:size = raw format_size(a.pages[i].format);
+                int64:stride = a.pages[i].width * size;
+                int64:from = (late.y0 * stride) + (late.x0 * size);
+                FbError:e = raw fb_page_write_rect(@b.pages, FbPageId{ id: b.lowering.pages[i] }, late.x0, late.y0, late.x1 - late.x0, late.y1 - late.y0, a.pages[i].bytes[from...a.pages[i].bytes.len], stride);
+                if (e != FbError.None) { all = false; }
+                drop atlas_paid(a, i, 0i64);
+            }
+        }
+        i = i + 1i64;
+    }
+    pass all;
+};
+
+// --- Frames
+
+func:end_of = FrameEnd(FrameOutcome:o) pure never fails {
+    pick (o) {
+        (FrameOutcome.Presented) { pass FrameEnd.Shown; },
+        (FrameOutcome.FlipPending, FrameOutcome.NoFreeSlot) { pass FrameEnd.Busy; },
+        (FrameOutcome.Disconnected) { pass FrameEnd.Gone; },
+        (FrameOutcome.Paused) { pass FrameEnd.Hidden; }
+    }
+};
+func:rect_of = RectPx(PixelBox:b) pure never fails { pass RectPx{ x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 }; };
+
+// Draws a frame. What it says is Refused when npkrender-fb takes the commands for wrong, which is a mistake of this library.
+pub func:fb_draw = FrameResult(FbBackend->:b, int64:number, Scene->:s, FrameView->:v, Supplies->:u, Changes->:g, Atlas->:a, List<PixelBox>->:damage) never fails {
+    FrameResult:r = FrameResult{ became: FrameEnd.Gone, drawn_by: RendererKind.Processor, picture: NO_BUFFER };
+    FbSurface->:f = @b.surfaces[number];
+    if (!f.there) { pass r; }
+    discard(raw bring_pages(b, a));
+    drop lower_to_fb(@b.lowering, s, v, u, g);
+    DirtyRegion:d = raw dirty_region(f.width, f.height);
+    if (g.everything) { drop fb_forget(@f.r); drop damage_everything(@d); }
+    int64:i = 0i64;
+    while (i < g.boxes.count) decreases (g.boxes.count - i) { drop add_damage(@d, raw rect_of(g.boxes[i])); i = i + 1i64; }
+    FbFrame:e = FbFrame{ err: FbError.NoTarget, outcome: FrameOutcome.Disconnected };
+    if (f.kind == SurfaceKind.Memory) { e = raw fb_render_frame(@f.r, @b.pages, @f.memory, @b.lowering.l, @d); }
+    if (f.kind == SurfaceKind.Screen) { e = raw fb_render_frame(@f.r, @b.pages, @b.screens[f.screen], @b.lowering.l, @d); }
+    if (f.kind == SurfaceKind.Shared) {
+        SlotLease:l = raw fb_pool_acquire(@f.pool);
+        e = raw fb_render_frame(@f.r, @b.pages, @f.pool, @b.lowering.l, @d);
+        if (l.ok && (e.err == FbError.None) && (e.outcome == FrameOutcome.Presented)) { r.picture = raw slot_buffer(@f.pool, l.index); }
+    }
+    if (e.err != FbError.None) { r.became = FrameEnd.Refused; pass r; }
+    r.became = raw end_of(e.outcome);
+    // What it says has changed, which with a blur is more than what it was told
+    if (r.became != FrameEnd.Shown) { pass r; }
+    i = 0i64;
+    while (i < f.r.shown.count) decreases (f.r.shown.count - i) { RectPx:q = f.r.shown.rects[i]; drop list_push(damage, PixelBox{ x0: q.x0, y0: q.y0, x1: q.x1, y1: q.y1 }); i = i + 1i64; }
+    pass r;
+};
+// Gives the window system a picture that somebody else has drawn: four bytes for each pixel, blue first.
+pub func:fb_hand_over = FrameResult(FbBackend->:b, int64:number, fixed uint8[]:pixels) never fails {
+    FrameResult:r = FrameResult{ became: FrameEnd.Gone, drawn_by: RendererKind.Processor, picture: NO_BUFFER };
+    FbSurface->:f = @b.surfaces[number];
+    if ((!f.there) || (f.kind != SurfaceKind.Shared) || (pixels.len < 4i64 * (f.width * f.height))) { pass r; }
+    SlotLease:l = raw fb_pool_acquire(@f.pool);
+    FbLease:e = raw f.pool.lease();
+    if ((!e.ok) || (!l.ok)) { r.became = raw end_of(e.outcome); pass r; }
+    while (b.row.count < f.width) decreases (f.width - b.row.count) { drop list_push(@b.row, 0u32); }
+    int64:y = 0i64;
+    while (y < f.height) decreases (f.height - y) {
+        fixed uint8[]:from = pixels[(4i64 * (y * f.width))...(4i64 * ((y + 1i64) * f.width))];
+        int64:x = 0i64;
+        while (x < f.width) decreases (f.width - x) {
+            b.row[x] = (from[4i64 * x] => uint32) | ((from[(4i64 * x) + 1i64] => uint32) << 8u32) | ((from[(4i64 * x) + 2i64] => uint32) << 16u32) | ((from[(4i64 * x) + 3i64] => uint32) << 24u32);
+            x = x + 1i64;
+        }
+        drop f.pool.put(b.row[0i64...f.width], f.width, 0i64, y, f.width, 1i64);
+        y = y + 1i64;
+    }
+    DirtyRegion:d = raw dirty_region(f.width, f.height);
+    drop damage_everything(@d);
+    r.became = raw end_of(raw f.pool.show(@d));
+    if (r.became == FrameEnd.Shown) { r.picture = raw slot_buffer(@f.pool, l.index); }
+    pass r;
+};
+func:slot_buffer = FrameBuffer(SealedShmSwapPool->:p, int64:index) never fails {
+    ShmSlotInfo:q = raw fb_pool_slot(p, index);
+    pass FrameBuffer{ kind: BufferKind.Shared, slot: index, turn: q.generation, file: raw fb_pool_fd(p), file_bytes: raw fb_pool_bytes(p), offset: q.offset, width: q.width, height: q.height, stride: q.stride };
+};
+pub func:fb_shown = NIL(FbBackend->:b, int64:number, int64:slot) never fails { drop fb_pool_mark_submitted(@b.surfaces[number].pool, slot); pass NIL; };
+pub func:fb_released = NIL(FbBackend->:b, int64:number, int64:slot, int64:turn) never fails { drop fb_pool_mark_released(@b.surfaces[number].pool, slot, turn); pass NIL; };
+
+// The last frame that was drawn for a surface, as words 0xAARRGGBB. False when there is none, or no room for it.
+pub func:fb_read = bool(FbBackend->:b, int64:number, uint8[]:out) never fails {
+    if ((number < 0i64) || (number >= b.surfaces.count)) { pass false; }
+    FbSurface->:f = @b.surfaces[number];
+    int64:n = f.r.shadow.count;
+    if ((!f.there) || (n != f.width * f.height) || (out.len < 4i64 * n)) { pass false; }
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        uint32:v = f.r.shadow[i];
+        out[4i64 * i] = (v & 255u32) =>! uint8;
+        out[(4i64 * i) + 1i64] = ((v >> 8u32) & 255u32) =>! uint8;
+        out[(4i64 * i) + 2i64] = ((v >> 16u32) & 255u32) =>! uint8;
+        out[(4i64 * i) + 3i64] = (v >> 24u32) =>! uint8;
+        i = i + 1i64;
+    }
+    pass true;
+};
+// The first `n` pixels of a row of the last frame, behind those that `out` has.
+pub func:fb_row = NIL(FbBackend->:b, int64:number, int64:y, int64:n, List<uint32>->:out) never fails {
+    int64:at = y * b.surfaces[number].width;
+    if ((y < 0i64) || (n > b.surfaces[number].width) || (at + n > b.surfaces[number].r.shadow.count)) { pass NIL; }
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { drop list_push(out, b.surfaces[number].r.shadow[at + i]); i = i + 1i64; }
+    pass NIL;
+};
+pub func:fb_quality = NIL(FbBackend->:b, int64:number, FbQuality:q) never fails { drop fb_set_quality(@b.surfaces[number].r, q); pass NIL; };
+
+// --- Screens
+
+func:screen_of = int64(FbBackend->:b, int64:number) never fails { pass is ((number < 0i64) || (number >= b.surfaces.count)) : -1i64 : (is (b.surfaces[number].there) : b.surfaces[number].screen : -1i64); };
+pub func:fb_screen_file = int64(FbBackend->:b, int64:number) never fails { int64:i = raw screen_of(b, number); if (i < 0i64) { pass -1i64; } pass (raw fb_drm_event_fd(@b.screens[i])); };
+pub func:fb_screen_events = NIL(FbBackend->:b, int64:number) never fails { int64:i = raw screen_of(b, number); if (i >= 0i64) { discard(raw fb_drm_dispatch_events(@b.screens[i])); } pass NIL; };
+pub func:fb_screen_pause = NIL(FbBackend->:b, int64:number, bool:away) never fails {
+    int64:i = raw screen_of(b, number);
+    if (i < 0i64) { pass NIL; }
+    if (away) { drop fb_drm_pause(@b.screens[i]); } else { drop fb_drm_resume(@b.screens[i]); drop fb_forget(@b.surfaces[number].r); }
+    pass NIL;
+};

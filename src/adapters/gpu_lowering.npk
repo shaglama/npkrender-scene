@@ -1,0 +1,736 @@
+mod:gpu_lowering;
+
+// A scene at one moment as the description of a frame for npkrender-gpu.
+//
+// What is drawn with the same shader and from the same page goes into one batch, although other things come in between, as long as nothing that lies between is touched: a list of a hundred lines with
+// a background each has two batches then, and not two hundred. Records are written only after every command has found its batch, because those of a batch follow each other.
+use "../contracts/geometry.npk".*;
+use "../contracts/scene.npk".*;
+use "../scene/frame_view.npk".*;
+use "./lowering.npk".*;
+use "../assets/atlas.npk".{Atlas, AtlasFormat, AtlasSpot, NO_SPOT};
+use "../assets/assets.npk".{Assets, is_video, curves_of};
+use "../glyph/slug_packer.npk".{SlugSpot};
+use "../glyph/glyph_outline.npk".{glyph_matrix, units_of_font};
+use "../assets/streams.npk".{stream_slot};
+use "../assets/shaders.npk".{shader_slot};
+use "../assets/ramps.npk".{faded};
+use "../assets/ramp_spots.npk".*;
+use "../assets/supplies.npk".*;
+use "../../../npkrender-gpu/src/contracts/gpu_types.npk".{RectPx, RectQ6, CornersQ6, SidesQ6, NO_CORNERS, NO_SIDES, ALL_PIXELS, NO_PIXELS};
+use "../../../npkrender-gpu/src/contracts/gpu_records.npk".{GpuFrameDesc, GpuSlot, GpuPaint, GpuPaintKind, GpuExtend, GpuOpaque, GpuRRect, GpuShadow, GpuGlyph, GpuSprite, GpuPath, GpuCustom, GpuSlug, GpuBatchKind, GpuBatch,
+    GpuBlend, GpuLayer, SLOT_AS_IT_IS, frame_desc, clear_desc, solid_paint, batch_of, layer_of, add_slot, add_opaque, add_rrect, add_shadow, add_glyph, add_sprite, add_path, add_custom, add_params, add_slug, add_layer, add_batch,
+    OPAQUE_WORDS, RRECT_WORDS, SHADOW_WORDS, GLYPH_WORDS, SPRITE_WORDS, PATH_WORDS, SLUG_WORDS};
+
+// A batch while it is filled. What it has is a chain of items; where they are, a chain of rows of boxes. Its pages are places in the atlas, counted from 1, until it is written.
+#[derive(Copy)]
+struct:BatchDraft = { GpuBatch:b; int64:first; int64:last; int64:rows; int64:row; PixelBox:all; };
+// A command, or with `page` only what it takes from that page of the atlas.
+#[derive(Copy)]
+struct:BatchItem = { int64:next; int64:cmd; int64:page; int64:ramp_x; int64:ramp_y; bool:core; };
+#[derive(Copy)]
+struct:BoxRow = { int64:next; PixelBox:all; int64:from; int64:count; };
+fixed int64:ROW_BOXES = 16i64;
+
+// What is drawn alone: the target, a layer or a mask.
+#[derive(Copy)]
+struct:OpenGroup = {
+    int64:layer;                // of the description
+    int64:cmd;                  // that opened it, or -1
+    int64:first;                // the pack from which on others may still be added to
+    bool:solids;                // whether opaque things may be drawn before all others: not behind a mask or a blur
+    int64:hiding;               // the pack that has them, or -1
+    int64:cut;                  // the clip with corners that cuts all of it, or -1
+    int64:depth;
+};
+
+pub struct:GpuLowering = {
+    GpuFrameDesc:d;
+    RampSpots:ramps;
+    List<BatchDraft>:packs;
+    List<BatchItem>:items;
+    List<BoxRow>:rows;
+    List<PixelBox>:boxes;
+    List<OpenGroup>:groups;
+    List<int64>:slots;              // the description's slot for each of the scene, or -1
+    List<PixelBox>:grounds;         // where the target is opaque already
+    // The renderer's own numbers for each page of the atlas, for each stream and for each shader. 0 for what it doesn't have
+    List<int64>:pages;
+    List<int64>:externals;
+    List<int64>:customs;
+    int64:curve_page; int64:band_page;      // and for the two of slug_packer.npk
+    bool:good;
+    bool:hides;                     // whether what is opaque is drawn first. It is only faster that way
+};
+pub func:gpu_lowering = GpuLowering() never fails {
+    pass GpuLowering{ d: raw frame_desc(), ramps: raw ramp_spots(), packs: raw list_init::<BatchDraft>(32i64), items: raw list_init::<BatchItem>(256i64), rows: raw list_init::<BoxRow>(64i64),
+                      boxes: raw list_init::<PixelBox>(256i64), groups: raw list_init::<OpenGroup>(4i64), slots: raw list_init::<int64>(4i64), grounds: raw list_init::<PixelBox>(8i64),
+                      pages: raw list_init::<int64>(8i64), externals: raw list_init::<int64>(1i64), customs: raw list_init::<int64>(1i64), curve_page: 0i64, band_page: 0i64, good: true, hides: true };
+};
+fixed int64:MOST_LAYERS = 64i64;                // DEFAULT_GPU_LIMITS and MOST_DEPTH of npkrender-gpu
+fixed int64:MOST_DEEP = 8i64;
+fixed int64:MOST_BATCHES = 4096i64;
+fixed int64:LOOK_BACK = 64i64;
+
+func:rect_px = RectPx(PixelBox:b) pure never fails { pass RectPx{ x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 }; };
+func:rect_q6 = RectQ6(BoxQ6:b, int64:dx, int64:dy) pure never fails { pass RectQ6{ x0: b.x0 + dx, y0: b.y0 + dy, x1: b.x1 + dx, y1: b.y1 + dy }; };
+func:corners_q6 = CornersQ6(Corners:r) pure never fails { pass CornersQ6{ top_left: r.top_left, top_right: r.top_right, bottom_right: r.bottom_right, bottom_left: r.bottom_left }; };
+func:same_rect = bool(RectPx:a, RectPx:b) pure never fails { pass ((a.x0 == b.x0) && (a.y0 == b.y0) && (a.x1 == b.x1) && (a.y1 == b.y1)); };
+func:is_everywhere = bool(RectPx:a) pure never fails { pass (raw same_rect(a, ALL_PIXELS)); };
+
+func:blend_of = GpuBlend(Blend:b) pure never fails {
+    pick (b) {
+        (Blend.Over) { pass GpuBlend.SrcOver; }, (Blend.Multiply) { pass GpuBlend.Multiply; }, (Blend.Screen) { pass GpuBlend.Screen; }, (Blend.Overlay) { pass GpuBlend.Overlay; },
+        (Blend.Darken) { pass GpuBlend.Darken; }, (Blend.Lighten) { pass GpuBlend.Lighten; }, (Blend.ColorDodge) { pass GpuBlend.ColorDodge; }, (Blend.ColorBurn) { pass GpuBlend.ColorBurn; },
+        (Blend.HardLight) { pass GpuBlend.HardLight; }, (Blend.SoftLight) { pass GpuBlend.SoftLight; }, (Blend.Difference) { pass GpuBlend.Difference; }, (Blend.Exclusion) { pass GpuBlend.Exclusion; },
+        (Blend.Hue) { pass GpuBlend.Hue; }, (Blend.Saturation) { pass GpuBlend.Saturation; }, (Blend.Color) { pass GpuBlend.Color; }, (Blend.Luminosity) { pass GpuBlend.Luminosity; }, (Blend.Plus) { pass GpuBlend.Plus; }
+    }
+};
+// What comes later is in front.
+func:depth_of = int64(int64:cmd) pure never fails { pass (4i64 * cmd) + 1i64; };
+
+// --- Finding a batch
+
+func:touches = bool(GpuLowering->:w, int64:pack, PixelBox:box) never fails {
+    if (!(raw boxes_meet(w.packs[pack].all, box))) { pass false; }
+    int64:r = w.packs[pack].rows;
+    while (r >= 0i64) unbounded {
+        BoxRow:row = w.rows[r];
+        if (raw boxes_meet(row.all, box)) {
+            int64:i = 0i64;
+            while (i < row.count) decreases (row.count - i) { if (raw boxes_meet(w.boxes[row.from + i], box)) { pass true; } i = i + 1i64; }
+        }
+        r = row.next;
+    }
+    pass false;
+};
+func:note_box = NIL(GpuLowering->:w, int64:pack, PixelBox:box) never fails {
+    w.packs[pack].all = raw joined_box(w.packs[pack].all, box);
+    int64:r = w.packs[pack].row;
+    if (r >= 0i64) {
+        int64:n = w.rows[r].count;
+        if (n < ROW_BOXES) {
+            w.boxes[w.rows[r].from + n] = box;
+            w.rows[r].count = n + 1i64;
+            w.rows[r].all = raw joined_box(w.rows[r].all, box);
+            pass NIL;
+        }
+    }
+    int64:at = w.rows.count;
+    drop list_push(@w.rows, BoxRow{ next: -1i64, all: box, from: w.boxes.count, count: 1i64 });
+    drop list_push(@w.boxes, box);
+    int64:i = 1i64;
+    while (i < ROW_BOXES) decreases (ROW_BOXES - i) { drop list_push(@w.boxes, NOWHERE); i = i + 1i64; }
+    if (r >= 0i64) { w.rows[r].next = at; } else { w.packs[pack].rows = at; }
+    w.packs[pack].row = at;
+    pass NIL;
+};
+
+func:one_page = bool(GpuBatchKind:k, int64:a, int64:b) pure never fails {
+    if (a == b) { pass true; }
+    // What has only one colour can go with any row of colours
+    pass (((a == 0i64) || (b == 0i64)) && ((k == GpuBatchKind.RRect) || (k == GpuBatchKind.Path)));
+};
+func:fits = bool(GpuBatch->:p, GpuBatch->:q, PixelBox:box) never fails {
+    if ((p.kind != q.kind) || (p.page_b != q.page_b) || (p.linear != q.linear) || (p.clipped != q.clipped) || (p.external != q.external) || (p.custom != q.custom)) { pass false; }
+    if (!(raw one_page(p.kind, p.page_a, q.page_a))) { pass false; }
+    if (!(raw same_rect(p.scissor, q.scissor))) {
+        // One that isn't cut can go with those that are, where these are all of it
+        if ((!(raw is_everywhere(q.scissor))) || (!(raw box_has(PixelBox{ x0: p.scissor.x0, y0: p.scissor.y0, x1: p.scissor.x1, y1: p.scissor.y1 }, box)))) { pass false; }
+    }
+    if (!p.clipped) { pass true; }
+    pass ((p.clip.x0 == q.clip.x0) && (p.clip.y0 == q.clip.y0) && (p.clip.x1 == q.clip.x1) && (p.clip.y1 == q.clip.y1) && (p.clip_radii.top_left == q.clip_radii.top_left)
+          && (p.clip_radii.top_right == q.clip_radii.top_right) && (p.clip_radii.bottom_right == q.clip_radii.bottom_right) && (p.clip_radii.bottom_left == q.clip_radii.bottom_left));
+};
+
+func:new_pack = int64(GpuLowering->:w, GpuBatch:b) never fails {
+    drop list_push(@w.packs, BatchDraft{ b: b, first: -1i64, last: -1i64, rows: -1i64, row: -1i64, all: NOWHERE });
+    pass w.packs.count - 1i64;
+};
+// The last batch of the group that takes such a thing, if nothing that was drawn since then is touched; or a new one.
+func:pack_for = int64(GpuLowering->:w, OpenGroup->:g, GpuBatch->:want, PixelBox:box) never fails {
+    int64:i = w.packs.count;
+    int64:looks = LOOK_BACK;
+    while ((i > g.first) && (looks > 0i64)) decreases i {
+        i = i - 1i64;
+        if (w.packs[i].b.layer != g.layer) { continue; }
+        looks = looks - 1i64;
+        if (w.packs[i].b.kind == GpuBatchKind.Opaque) { continue; }
+        if (raw fits(@w.packs[i].b, want, box)) {
+            if (w.packs[i].b.page_a == 0i64) { w.packs[i].b.page_a = want.page_a; }
+            pass i;
+        }
+        if (raw touches(w, i, box)) { break; }
+    }
+    pass (raw new_pack(w, <-want));
+};
+func:add_item = NIL(GpuLowering->:w, int64:pack, BatchItem:item, PixelBox:box) never fails {
+    int64:at = w.items.count;
+    drop list_push(@w.items, item);
+    if (w.packs[pack].last >= 0i64) { w.items[w.packs[pack].last].next = at; } else { w.packs[pack].first = at; }
+    w.packs[pack].last = at;
+    drop note_box(w, pack, box);
+    pass NIL;
+};
+func:item_of = BatchItem(int64:cmd, int64:page) pure never fails { pass BatchItem{ next: -1i64, cmd: cmd, page: page, ramp_x: 0i64, ramp_y: 0i64, core: false }; };
+
+// --- What cuts a command
+
+// Whether the corners of a clip can touch something in this box.
+func:corners_touch = bool(SeenClip->:c, PixelBox:b) never fails {
+    int64:left = raw higher_of(c.radii.top_left, c.radii.bottom_left);
+    int64:right = raw higher_of(c.radii.top_right, c.radii.bottom_right);
+    int64:top = raw higher_of(c.radii.top_left, c.radii.top_right);
+    int64:bottom = raw higher_of(c.radii.bottom_left, c.radii.bottom_right);
+    // Half a pixel at the edges is soft
+    int64:x0 = (b.x0 << 6i64) - 32i64;
+    int64:y0 = (b.y0 << 6i64) - 32i64;
+    int64:x1 = (b.x1 << 6i64) + 32i64;
+    int64:y1 = (b.y1 << 6i64) + 32i64;
+    bool:whole = (((c.edge.x0 | c.edge.y0 | c.edge.x1 | c.edge.y1) & 63i64) == 0i64);
+    if (whole) { x0 = x0 + 32i64; y0 = y0 + 32i64; x1 = x1 - 32i64; y1 = y1 - 32i64; }
+    if ((x0 < c.edge.x0) || (y0 < c.edge.y0) || (x1 > c.edge.x1) || (y1 > c.edge.y1)) { pass true; }
+    bool:between = ((x0 >= c.edge.x0 + left) && (x1 <= c.edge.x1 - right));
+    bool:beside = ((y0 >= c.edge.y0 + top) && (y1 <= c.edge.y1 - bottom));
+    pass (!(between || beside));
+};
+func:cut_by_corners = NIL(GpuLowering->:w, FrameView->:v, OpenGroup->:g, int64:clip, PixelBox:box, GpuBatch->:b) never fails {
+    SeenClip->:c = @v.clips[clip];
+    if (!c.round) { pass NIL; }
+    if (g.cut >= 0i64) { if (raw same_corners(@v.clips[g.cut], c)) { pass NIL; } }
+    if (!(raw corners_touch(c, box))) { pass NIL; }
+    b.clipped = true;
+    b.clip = raw rect_q6(c.edge, 0i64, 0i64);
+    b.clip_radii = raw corners_q6(c.radii);
+    pass NIL;
+};
+// All the pixels that a command could change, if nothing cut it.
+func:reach_of = PixelBox(SceneCmd->:c, SlotNow:n) never fails { pass (raw affine_bounds(n.m, c.bounds)); };
+func:scissor_for = RectPx(FrameView->:v, SceneCmd->:c, SlotNow:n) never fails {
+    PixelBox:k = v.clips[c.clip].box;
+    pass is (raw box_has(k, raw reach_of(c, n))) : ALL_PIXELS : raw rect_px(k);
+};
+
+// --- Groups
+
+func:open_group = NIL(GpuLowering->:w, Scene->:s, FrameView->:v, int64:i, bool:mask) never fails {
+    SceneCmd->:c = @s.cmds[i];
+    OpenGroup:up = w.groups[w.groups.count - 1i64];
+    GpuLayer:l = raw layer_of(up.layer, raw rect_px(v.cmds[i].box));
+    if (!mask) {
+        l.opacity = ((c.opacity * v.slots[c.slot].opacity) + 127i64) / 255i64;
+        l.blend = raw blend_of(c.blend);
+        l.sigma = c.sigma;
+        l.tint = c.color;
+    }
+    if ((w.d.layers.count >= MOST_LAYERS) || (up.depth >= MOST_DEEP)) { w.good = false; }
+    int64:cut = is (v.clips[c.clip].round) : c.clip : -1i64;
+    int64:layer = raw add_layer(@w.d, l);
+    drop list_push(@w.groups, OpenGroup{ layer: layer, cmd: i, first: w.packs.count, solids: true, hiding: -1i64, cut: is (mask) : up.cut : cut, depth: up.depth + 1i64 });
+    pass NIL;
+};
+func:close_group = NIL(GpuLowering->:w, Scene->:s, FrameView->:v) never fails {
+    if (w.groups.count < 2i64) { pass NIL; }
+    OpenGroup:g = w.groups[w.groups.count - 1i64];
+    drop list_truncate(@w.groups, w.groups.count - 1i64);
+    int64:up = w.groups.count - 1i64;
+    SceneCmd->:c = @s.cmds[g.cmd];
+    PixelBox:box = v.cmds[g.cmd].box;
+    bool:mask = (c.kind == SceneKind.Mask);
+    GpuBatch:b = raw batch_of(is (mask) : GpuBatchKind.LayerMask : GpuBatchKind.Layer, w.groups[up].layer, 0i64, 0i64);
+    b.child = g.layer;
+    b.z = raw depth_of(g.cmd);
+    b.scissor = raw rect_px(box);
+    b.luminance = c.luminance;
+    if (!mask) { drop cut_by_corners(w, v, @w.groups[up], c.clip, box, @b); }
+    int64:p = raw new_pack(w, b);
+    drop note_box(w, p, box);
+    if (mask || (c.sigma > 0i64)) { drop close_off(w, up); }
+    pass NIL;
+};
+// Nothing that comes later may be drawn before what is there now.
+func:close_off = NIL(GpuLowering->:w, int64:group) never fails {
+    w.groups[group].first = w.packs.count;
+    w.groups[group].solids = false;
+    pass NIL;
+};
+
+// A mask that is only one outline needs no picture of its own. How many commands that are, or 0.
+func:simple_mask = int64(GpuLowering->:w, Scene->:s, FrameView->:v, Supplies->:u, int64:i) never fails {
+    if ((i + 2i64 >= s.cmds.count) || s.cmds[i].luminance) { pass 0i64; }
+    SceneCmd->:c = @s.cmds[i + 1i64];
+    if ((c.kind != SceneKind.Shape) || (s.cmds[i + 2i64].kind != SceneKind.Pop) || (c.gradient >= 0i64) || (c.color >> 24u32 != 255u32) || (v.slots[c.slot].opacity != 255i64)) { pass 0i64; }
+    if (u.first[i + 2i64] - u.first[i + 1i64] != 1i64) { pass 0i64; }
+    int64:up = w.groups.count - 1i64;
+    Blit:b = u.blits[u.first[i + 1i64]];
+    // The coverage may be smaller than where the outline could be: beside it there is nothing
+    SlotNow:n = v.slots[c.slot];
+    PixelBox:box = PixelBox{ x0: b.x, y0: b.y, x1: b.x + b.w, y1: b.y + b.h };
+    if (raw only_moves(n.m)) { box = raw moved_box(box, n.m.dx >> 16i64, n.m.dy >> 16i64); }
+    box = raw common_box(box, v.cmds[i + 1i64].box);
+    if (raw is_nowhere(box)) { pass 0i64; }
+    GpuBatch:q = raw batch_of(GpuBatchKind.PathMask, w.groups[up].layer, 0i64, 0i64);
+    q.page_b = b.page + 1i64;
+    q.scissor = raw rect_px(box);
+    drop cut_by_corners(w, v, @w.groups[up], c.clip, box, @q);
+    int64:p = raw new_pack(w, q);
+    drop add_item(w, p, raw item_of(i + 1i64, b.page), box);
+    drop close_off(w, up);
+    pass 3i64;
+};
+
+// --- Commands
+
+func:slot_for = int64(GpuLowering->:w, FrameView->:v, int64:slot) never fails {
+    while (w.slots.count <= slot) decreases (slot + 1i64 - w.slots.count) { drop list_push(@w.slots, -1i64); }
+    if (w.slots[slot] < 0i64) {
+        // Opacities are in the colours already
+        Transform:m = v.slots[slot].m;
+        w.slots[slot] = raw add_slot(@w.d, GpuSlot{ xx: m.xx, yx: m.yx, xy: m.xy, yy: m.yy, dx: m.dx, dy: m.dy, opacity: 255i64 });
+    }
+    pass w.slots[slot];
+};
+
+func:is_solid_box = bool(SceneCmd->:c, SlotNow:n) never fails { pass ((raw only_moves(n.m)) && (n.opacity == 255i64) && (c.gradient < 0i64) && ((c.color >> 24u32) == 255u32)); };
+// The part of a rectangle that is one opaque colour, in whole pixels.
+func:core_of = PixelBox(SceneCmd->:c, SlotNow:n) never fails {
+    int64:left = raw higher_of(c.border.left, raw higher_of(c.radii.top_left, c.radii.bottom_left));
+    int64:right = raw higher_of(c.border.right, raw higher_of(c.radii.top_right, c.radii.bottom_right));
+    int64:top = raw higher_of(c.border.top, raw higher_of(c.radii.top_left, c.radii.top_right));
+    int64:bottom = raw higher_of(c.border.bottom, raw higher_of(c.radii.bottom_left, c.radii.bottom_right));
+    PixelBox:b = PixelBox{ x0: (c.box.x0 + left + 63i64) >> 6i64, y0: (c.box.y0 + top + 63i64) >> 6i64, x1: (c.box.x1 - right) >> 6i64, y1: (c.box.y1 - bottom) >> 6i64 };
+    pass (raw moved_box(b, n.m.dx >> 16i64, n.m.dy >> 16i64));
+};
+fixed int64:WORTH_IT = 16384i64;            // pixels: what is smaller costs more than it saves
+
+func:lower_quad = NIL(GpuLowering->:w, Atlas->:a, Scene->:s, FrameView->:v, int64:i) never fails {
+    SceneCmd->:c = @s.cmds[i];
+    SlotNow:n = v.slots[c.slot];
+    PixelBox:box = v.cmds[i].box;
+    int64:up = w.groups.count - 1i64;
+    bool:solid = raw is_solid_box(c, n);
+    bool:plain = (solid && (raw no_corners(c.radii)) && (c.border_color == 0u32) && (((c.box.x0 | c.box.y0 | c.box.x1 | c.box.y1) & 63i64) == 0i64));
+    GpuBatch:b = raw batch_of(GpuBatchKind.RRect, w.groups[up].layer, 0i64, 0i64);
+    drop cut_by_corners(w, v, @w.groups[up], c.clip, box, @b);
+    // What is opaque hides everything behind it before that is drawn
+    PixelBox:core = NOWHERE;
+    if (solid && w.hides && w.groups[up].solids) {
+        core = raw common_box(raw core_of(c, n), box);
+        if (b.clipped) { if (raw corners_touch(@v.clips[c.clip], core)) { core = NOWHERE; } }
+        if ((!plain) && ((core.x1 - core.x0) * (core.y1 - core.y0) < WORTH_IT)) { core = NOWHERE; }
+    }
+    if ((!(raw is_nowhere(core)))) {
+        if (w.groups[up].hiding < 0i64) { int64:made = raw new_pack(w, raw batch_of(GpuBatchKind.Opaque, w.groups[up].layer, 0i64, 0i64)); w.groups[up].hiding = made; }
+        BatchItem:q = raw item_of(i, -1i64);
+        q.core = true;
+        drop add_item(w, w.groups[up].hiding, q, core);
+        if ((up == 0i64) && ((core.x1 - core.x0) * (core.y1 - core.y0) >= WORTH_IT / 4i64)) { drop list_push(@w.grounds, core); }
+        if (plain && (!b.clipped)) { pass NIL; }
+    }
+    BatchItem:q = raw item_of(i, -1i64);
+    if (c.gradient >= 0i64) {
+        AtlasSpot:r = raw find_ramp(@w.ramps, a, s, c.gradient, n.opacity);
+        if (r.page < 0i64) { pass NIL; }
+        b.page_a = r.page + 1i64;
+        q.ramp_x = r.x;
+        q.ramp_y = r.y;
+        q.page = r.page;
+    }
+    b.scissor = raw scissor_for(v, c, n);
+    drop add_item(w, raw pack_for(w, @w.groups[up], @b, box), q, box);
+    pass NIL;
+};
+
+// What a command takes from pages: one item for each of them, with the pixels that it really touches.
+fixed int64:PAGES_OF_ONE = 8i64;
+func:lower_blits = NIL(GpuLowering->:w, Scene->:s, FrameView->:v, Supplies->:u, Atlas->:a, int64:i) never fails {
+    SceneCmd->:c = @s.cmds[i];
+    SlotNow:n = v.slots[c.slot];
+    PixelBox:seen = v.cmds[i].box;
+    bool:moves = raw only_moves(n.m);
+    int64:dx = is (moves) : n.m.dx >> 16i64 : 0i64;
+    int64:dy = is (moves) : n.m.dy >> 16i64 : 0i64;
+    bool:round_picture = ((c.kind != SceneKind.Glyphs) && (!(raw no_corners(c.radii))));
+    int64[8]:pages = [];
+    int64[8]:one = [];                          // the first blit of each
+    int64[32]:edges = [];                       // what they touch
+    int64:count = 0i64;
+    int64:at = 0i64;
+    int64:k = u.first[i];
+    int64:to = u.first[i + 1i64];
+    while (k < to) decreases (to - k) {
+        Blit:b = u.blits[k];
+        k = k + 1i64;
+        PixelBox:q = seen;
+        if ((!b.whole) && (!round_picture)) {
+            q = raw common_box(PixelBox{ x0: b.x + dx, y0: b.y + dy, x1: b.x + dx + b.w, y1: b.y + dy + b.h }, seen);
+            if (raw is_nowhere(q)) { continue; }
+        }
+        bool:known = false;
+        if (at < count) { known = (pages[at] == b.page); }
+        if (!known) {
+            at = 0i64;
+            while (at < count) decreases (count - at) { if (pages[at] == b.page) { known = true; break; } at = at + 1i64; }
+        }
+        if (!known) {
+            if (count >= PAGES_OF_ONE) { w.good = false; pass NIL; }
+            at = count;
+            count = count + 1i64;
+            pages[at] = b.page;
+            one[at] = k - 1i64;
+            edges[4i64 * at] = q.x0;
+            edges[(4i64 * at) + 1i64] = q.y0;
+            edges[(4i64 * at) + 2i64] = q.x1;
+            edges[(4i64 * at) + 3i64] = q.y1;
+            continue;
+        }
+        edges[4i64 * at] = raw lower_of(edges[4i64 * at], q.x0);
+        edges[(4i64 * at) + 1i64] = raw lower_of(edges[(4i64 * at) + 1i64], q.y0);
+        edges[(4i64 * at) + 2i64] = raw higher_of(edges[(4i64 * at) + 2i64], q.x1);
+        edges[(4i64 * at) + 3i64] = raw higher_of(edges[(4i64 * at) + 3i64], q.y1);
+    }
+    at = 0i64;
+    while (at < count) decreases (count - at) {
+        PixelBox:box = PixelBox{ x0: edges[4i64 * at], y0: edges[(4i64 * at) + 1i64], x1: edges[(4i64 * at) + 2i64], y1: edges[(4i64 * at) + 3i64] };
+        drop lower_page(w, s, v, a, i, u.blits[one[at]], box);
+        at = at + 1i64;
+    }
+    pass NIL;
+};
+func:lower_page = NIL(GpuLowering->:w, Scene->:s, FrameView->:v, Atlas->:a, int64:i, Blit:b, PixelBox:box) never fails {
+    SceneCmd->:c = @s.cmds[i];
+    SlotNow:n = v.slots[c.slot];
+    int64:up = w.groups.count - 1i64;
+    GpuBatch:q = raw batch_of(GpuBatchKind.Sprite, w.groups[up].layer, 0i64, 0i64);
+    BatchItem:item = raw item_of(i, b.page);
+    if (b.format == AtlasFormat.Colour) { q.page_a = b.page + 1i64; if (b.whole) { q.scissor = raw scissor_for(v, c, n); } }
+    else if (c.kind == SceneKind.Glyphs) {
+        q.kind = GpuBatchKind.Glyph;
+        q.page_a = b.page + 1i64;
+        q.linear = ((up == 0i64) && (raw is_on_ground(w, box)));
+    }
+    else {
+        q.kind = GpuBatchKind.Path;
+        q.page_b = b.page + 1i64;
+        if (c.gradient >= 0i64) {
+            AtlasSpot:r = raw find_ramp(@w.ramps, a, s, c.gradient, n.opacity);
+            if (r.page < 0i64) { pass NIL; }
+            q.page_a = r.page + 1i64;
+            item.ramp_x = r.x;
+            item.ramp_y = r.y;
+        }
+    }
+    if ((c.kind != SceneKind.Glyphs) && (!(raw no_corners(c.radii)))) { q.scissor = raw scissor_for(v, c, n); }
+    drop cut_by_corners(w, v, @w.groups[up], c.clip, box, @q);
+    drop add_item(w, raw pack_for(w, @w.groups[up], @q, box), item, box);
+    pass NIL;
+};
+
+// Text that turns or grows, from the curves of its glyphs. They are packed now, and brought to the device before the records are written.
+func:lower_curves = NIL(GpuLowering->:w, Assets->:assets, Scene->:s, FrameView->:v, int64:i) never fails {
+    SceneCmd->:c = @s.cmds[i];
+    bool:some = false;
+    int64:k = 0i64;
+    while (k < c.count) decreases (c.count - k) {
+        SlugSpot:q = raw curves_of(assets, c.font, s.glyphs[c.from + k].glyph, c.bold);
+        if (q.there) { some = true; }
+        k = k + 1i64;
+    }
+    if (!some) { pass NIL; }
+    int64:up = w.groups.count - 1i64;
+    PixelBox:box = v.cmds[i].box;
+    GpuBatch:b = raw batch_of(GpuBatchKind.Slug, w.groups[up].layer, 0i64, 0i64);
+    b.linear = ((up == 0i64) && (raw is_on_ground(w, box)));
+    b.scissor = raw scissor_for(v, c, v.slots[c.slot]);
+    drop cut_by_corners(w, v, @w.groups[up], c.clip, box, @b);
+    drop add_item(w, raw pack_for(w, @w.groups[up], @b, box), raw item_of(i, -1i64), box);
+    pass NIL;
+};
+func:write_curves = NIL(GpuLowering->:w, Assets->:assets, Scene->:s, FrameView->:v, BatchItem->:item) never fails {
+    SceneCmd->:c = @s.cmds[item.cmd];
+    SlotNow:n = v.slots[c.slot];
+    int64:units = raw units_of_font(@assets.fonts, c.font);
+    if (units == 0i64) { pass NIL; }
+    int64:slot = raw slot_for(w, v, c.slot);
+    uint32:ink = is (n.opacity >= 255i64) : c.color : raw thinner(c.color, n.opacity);
+    int64:k = 0i64;
+    while (k < c.count) decreases (c.count - k) {
+        SceneGlyph:g = s.glyphs[c.from + k];
+        k = k + 1i64;
+        SlugSpot:q = raw curves_of(assets, c.font, g.glyph, c.bold);
+        if (!q.there) { continue; }
+        Transform:m = raw glyph_matrix(c.size, units, g.x => int64, g.y => int64, c.slanted);
+        discard(raw add_slug(@w.d, GpuSlug{ x0: q.x0, y0: q.y0, x1: q.x1, y1: q.y1, xx: m.xx << q.shift, yx: m.yx << q.shift, xy: m.xy << q.shift, yy: m.yy << q.shift, dx: m.dx, dy: m.dy, bands_at: q.bands_at,
+                                            bands_x: q.bands_x, bands_y: q.bands_y, curves_at: q.curves_at, even_odd: false, color: ink, z: raw depth_of(item.cmd), slot: slot }));
+    }
+    pass NIL;
+};
+func:lower_video = NIL(GpuLowering->:w, Assets->:assets, Scene->:s, FrameView->:v, int64:i) never fails {
+    SceneCmd->:c = @s.cmds[i];
+    int64:n = raw stream_slot(@assets.streams, StreamId{ id: c.thing });
+    if (n >= w.externals.count) { pass NIL; }
+    if (w.externals[n] == 0i64) { pass NIL; }
+    int64:up = w.groups.count - 1i64;
+    GpuBatch:b = raw batch_of(GpuBatchKind.External, w.groups[up].layer, 0i64, 0i64);
+    b.external = w.externals[n];
+    b.scissor = raw scissor_for(v, c, v.slots[c.slot]);
+    drop cut_by_corners(w, v, @w.groups[up], c.clip, v.cmds[i].box, @b);
+    drop add_item(w, raw pack_for(w, @w.groups[up], @b, v.cmds[i].box), raw item_of(i, -1i64), v.cmds[i].box);
+    pass NIL;
+};
+func:lower_widget = NIL(GpuLowering->:w, Assets->:assets, Scene->:s, FrameView->:v, int64:i) never fails {
+    SceneCmd->:c = @s.cmds[i];
+    int64:n = raw shader_slot(@assets.shaders, ShaderId{ id: c.thing });
+    if ((n >= w.customs.count) || (!(raw only_moves(v.slots[c.slot].m))) || (v.slots[c.slot].opacity == 0i64)) { pass NIL; }
+    if (w.customs[n] == 0i64) { pass NIL; }
+    int64:up = w.groups.count - 1i64;
+    PixelBox:box = v.cmds[i].box;
+    GpuBatch:b = raw batch_of(GpuBatchKind.Custom, w.groups[up].layer, 0i64, 0i64);
+    b.custom = w.customs[n];
+    b.scissor = raw scissor_for(v, c, v.slots[c.slot]);
+    // A shader of a widget knows nothing of corners and opacities around it: then it is drawn alone first
+    GpuBatch:put = raw batch_of(GpuBatchKind.Layer, w.groups[up].layer, 0i64, 0i64);
+    drop cut_by_corners(w, v, @w.groups[up], c.clip, box, @put);
+    if (put.clipped || (v.slots[c.slot].opacity < 255i64)) {
+        if ((w.d.layers.count >= MOST_LAYERS) || (w.groups[up].depth >= MOST_DEEP)) { w.good = false; pass NIL; }
+        GpuLayer:l = raw layer_of(w.groups[up].layer, raw rect_px(box));
+        l.opacity = v.slots[c.slot].opacity;
+        put.child = raw add_layer(@w.d, l);
+        put.z = raw depth_of(i);
+        put.scissor = raw rect_px(box);
+        b.layer = put.child;
+        int64:inner = raw new_pack(w, b);
+        drop add_item(w, inner, raw item_of(i, -1i64), box);
+        int64:outer = raw new_pack(w, put);
+        drop note_box(w, outer, box);
+        pass NIL;
+    }
+    drop add_item(w, raw pack_for(w, @w.groups[up], @b, box), raw item_of(i, -1i64), box);
+    pass NIL;
+};
+// Whether the target is opaque there already: text is mixed with it as light then.
+func:is_on_ground = bool(GpuLowering->:w, PixelBox:box) never fails {
+    int64:i = w.grounds.count;
+    int64:looks = 32i64;
+    while ((i > 0i64) && (looks > 0i64)) decreases i { i = i - 1i64; looks = looks - 1i64; if (raw box_has(w.grounds[i], box)) { pass true; } }
+    pass false;
+};
+
+// The first half: which batch everything goes into. Rows of colours find their places on pages here, so the pages can be brought to the device only afterwards. False for a scene that is too deep for
+// this renderer.
+pub func:sort_for_gpu = bool(GpuLowering->:w, Assets->:assets, Scene->:s, FrameView->:v, Supplies->:u) never fails {
+    drop clear_desc(@w.d);
+    drop list_clear(@w.packs);
+    drop list_clear(@w.items);
+    drop list_clear(@w.rows);
+    drop list_clear(@w.boxes);
+    drop list_clear(@w.groups);
+    drop list_clear(@w.slots);
+    drop list_clear(@w.grounds);
+    w.good = true;
+    w.d.clear_color = s.paper;
+    discard(raw add_slot(@w.d, SLOT_AS_IT_IS));
+    PixelBox:all = PixelBox{ x0: 0i64, y0: 0i64, x1: s.width, y1: s.height };
+    discard(raw add_layer(@w.d, raw layer_of(0i64, raw rect_px(all))));
+    drop list_push(@w.groups, OpenGroup{ layer: 0i64, cmd: -1i64, first: 0i64, solids: true, hiding: -1i64, cut: -1i64, depth: 0i64 });
+    if ((s.paper >> 24u32) == 255u32) { drop list_push(@w.grounds, all); }
+    int64:i = 0i64;
+    while (i < s.cmds.count) decreases (s.cmds.count - i) {
+        SceneCmd->:c = @s.cmds[i];
+        int64:here = i;
+        i = i + 1i64;
+        if (c.kind == SceneKind.Pop) { drop close_group(w, s, v); continue; }
+        if (raw is_nowhere(v.cmds[here].box)) {
+            // A layer that nothing is seen of goes with all that is in it. A mask without anything leaves nothing
+            if (c.kind == SceneKind.Layer) { i = v.mates[here] + 1i64; }
+            if (c.kind != SceneKind.Mask) { continue; }
+        }
+        pick (c.kind) {
+            (SceneKind.Layer) { drop open_group(w, s, v, here, false); },
+            (SceneKind.Mask) {
+                int64:n = raw simple_mask(w, s, v, u, here);
+                if (n > 0i64) { i = here + n; } else { drop open_group(w, s, v, here, true); }
+            },
+            (SceneKind.Quad) { drop lower_quad(w, @assets.atlas, s, v, here); },
+            (SceneKind.Shadow) {
+                int64:up = w.groups.count - 1i64;
+                GpuBatch:b = raw batch_of(GpuBatchKind.Shadow, w.groups[up].layer, 0i64, 0i64);
+                b.scissor = raw scissor_for(v, c, v.slots[c.slot]);
+                drop cut_by_corners(w, v, @w.groups[up], c.clip, v.cmds[here].box, @b);
+                drop add_item(w, raw pack_for(w, @w.groups[up], @b, v.cmds[here].box), raw item_of(here, -1i64), v.cmds[here].box);
+            },
+            (SceneKind.Stream) { if (raw is_video(assets, c)) { drop lower_video(w, assets, s, v, here); } else { drop lower_blits(w, s, v, u, @assets.atlas, here); } },
+            (SceneKind.Widget) {
+                if (u.first[here] == u.first[here + 1i64]) { drop lower_widget(w, assets, s, v, here); } else { drop lower_blits(w, s, v, u, @assets.atlas, here); }
+            },
+            (SceneKind.Glyphs) {
+                if (!(raw only_moves(v.slots[c.slot].m))) { drop lower_curves(w, assets, s, v, here); }
+                drop lower_blits(w, s, v, u, @assets.atlas, here);
+            },
+            (SceneKind.Shape, SceneKind.Picture) { drop lower_blits(w, s, v, u, @assets.atlas, here); },
+            (*) { }
+        }
+        if (!w.good) { pass false; }
+    }
+    pass (w.packs.count <= MOST_BATCHES);
+};
+
+// --- Writing
+
+func:paint_for = GpuPaint(Scene->:s, SceneCmd->:c, SlotNow:n, bool:on_target, BatchItem->:item) never fails {
+    if (c.gradient < 0i64) { pass (raw solid_paint(raw faded(c.color, n.opacity))); }
+    SceneGradient:g = s.gradients[c.gradient];
+    if (on_target) { g = (raw seen_gradient(g, n)).g; }
+    pass GpuPaint{
+        kind: is (g.kind == PaintKind.Linear) : GpuPaintKind.Linear : (is (g.kind == PaintKind.Radial) : GpuPaintKind.Radial : GpuPaintKind.Conic),
+        extend: is (g.extend == PaintExtend.Pad) : GpuExtend.Pad : (is (g.extend == PaintExtend.Repeat) : GpuExtend.Repeat : GpuExtend.Reflect),
+        color: 0u32, ramp_x: item.ramp_x, ramp_y: item.ramp_y, xx: g.xx, yx: g.yx, dx: g.dx, xy: g.xy, yy: g.yy, dy: g.dy, focal_x: g.focal_x, focal_r: g.focal_r };
+};
+
+func:write_quad = NIL(GpuLowering->:w, Scene->:s, FrameView->:v, BatchItem->:item) never fails {
+    SceneCmd->:c = @s.cmds[item.cmd];
+    SlotNow:n = v.slots[c.slot];
+    bool:moves = raw only_moves(n.m);
+    int64:dx = is (moves) : (n.m.dx >> 16i64) << 6i64 : 0i64;
+    int64:dy = is (moves) : (n.m.dy >> 16i64) << 6i64 : 0i64;
+    discard(raw add_rrect(@w.d, GpuRRect{
+        box: raw rect_q6(c.box, dx, dy), radii: raw corners_q6(c.radii), border: SidesQ6{ top: c.border.top, right: c.border.right, bottom: c.border.bottom, left: c.border.left },
+        border_color: raw faded(c.border_color, n.opacity), paint: raw paint_for(s, c, n, moves, item), z: raw depth_of(item.cmd), slot: is (moves) : 0i64 : raw slot_for(w, v, c.slot) }));
+    pass NIL;
+};
+func:write_core = NIL(GpuLowering->:w, Scene->:s, FrameView->:v, BatchItem->:item) never fails {
+    SceneCmd->:c = @s.cmds[item.cmd];
+    SlotNow:n = v.slots[c.slot];
+    PixelBox:b = raw common_box(raw core_of(c, n), v.cmds[item.cmd].box);
+    discard(raw add_opaque(@w.d, GpuOpaque{ box: raw rect_px(b), color: c.color, z: (raw depth_of(item.cmd)) + 1i64, slot: 0i64 }));
+    pass NIL;
+};
+func:write_shadow = NIL(GpuLowering->:w, Scene->:s, FrameView->:v, BatchItem->:item) never fails {
+    SceneCmd->:c = @s.cmds[item.cmd];
+    SlotNow:n = v.slots[c.slot];
+    bool:moves = raw only_moves(n.m);
+    int64:dx = is (moves) : (n.m.dx >> 16i64) << 6i64 : 0i64;
+    int64:dy = is (moves) : (n.m.dy >> 16i64) << 6i64 : 0i64;
+    discard(raw add_shadow(@w.d, GpuShadow{ box: raw rect_q6(c.box, dx, dy), radii: raw corners_q6(c.radii), dx: c.dx, dy: c.dy, spread: c.spread, sigma: c.sigma, color: raw faded(c.color, n.opacity),
+                                            inset: c.inset, z: raw depth_of(item.cmd), slot: is (moves) : 0i64 : raw slot_for(w, v, c.slot) }));
+    pass NIL;
+};
+func:all_of = uint32(int64:v) pure never fails { uint32:b = v =>! uint32; pass (b | (b << 8u32) | (b << 16u32) | (b << 24u32)); };
+
+func:write_blits = NIL(GpuLowering->:w, Scene->:s, FrameView->:v, Supplies->:u, GpuBatchKind:kind, BatchItem->:item) never fails {
+    SceneCmd->:c = @s.cmds[item.cmd];
+    SlotNow:n = v.slots[c.slot];
+    bool:moves = raw only_moves(n.m);
+    int64:dx = is (moves) : n.m.dx >> 16i64 : 0i64;
+    int64:dy = is (moves) : n.m.dy >> 16i64 : 0i64;
+    PixelBox:seen = v.cmds[item.cmd].box;
+    int64:z = raw depth_of(item.cmd);
+    uint32:ink = is (n.opacity >= 255i64) : c.color : raw thinner(c.color, n.opacity);
+    int64:opacity = is (c.kind == SceneKind.Glyphs) : (((c.color >> 24u32) => int64) * n.opacity + 127i64) / 255i64 : ((c.opacity * n.opacity) + 127i64) / 255i64;
+    GpuPaint:paint = is (kind == GpuBatchKind.Path) : raw paint_for(s, c, n, true, item) : raw solid_paint(4294967295u32);
+    int64:k = u.first[item.cmd];
+    int64:to = u.first[item.cmd + 1i64];
+    while (k < to) decreases (to - k) {
+        Blit:b = u.blits[k];
+        k = k + 1i64;
+        if (b.page != item.page) { continue; }
+        if (b.whole || ((kind == GpuBatchKind.Sprite) && (c.kind != SceneKind.Glyphs) && (!(raw no_corners(c.radii))))) { drop write_picture(w, v, c, n, b, z, opacity); continue; }
+        // Pixel by pixel: only those that can be seen
+        PixelBox:at = PixelBox{ x0: b.x + dx, y0: b.y + dy, x1: b.x + dx + b.w, y1: b.y + dy + b.h };
+        PixelBox:q = raw common_box(at, seen);
+        if (raw is_nowhere(q)) { continue; }
+        int64:from_x = b.from_x + q.x0 - at.x0;
+        int64:from_y = b.from_y + q.y0 - at.y0;
+        int64:width = q.x1 - q.x0;
+        int64:height = q.y1 - q.y0;
+        if (kind == GpuBatchKind.Glyph) { discard(raw add_glyph(@w.d, GpuGlyph{ x: q.x0, y: q.y0, from_x: from_x, from_y: from_y, width: width, height: height, color: ink, z: z, slot: 0i64 })); }
+        else if (kind == GpuBatchKind.Sprite) {
+            discard(raw add_sprite(@w.d, GpuSprite{ box: raw rect_q6(raw in_64ths(q), 0i64, 0i64), from_x0: from_x << 16i64, from_y0: from_y << 16i64, from_x1: (from_x + width) << 16i64,
+                                                    from_y1: (from_y + height) << 16i64, radii: NO_CORNERS, tint: raw all_of(opacity), smooth: false, z: z, slot: 0i64 }));
+        }
+        else { discard(raw add_path(@w.d, GpuPath{ x: q.x0, y: q.y0, from_x: from_x, from_y: from_y, width: width, height: height, paint: paint, z: z, slot: 0i64 })); }
+    }
+    pass NIL;
+};
+// A picture as a whole: one that has been made as large as it is drawn, or one that the device brings to its size.
+func:write_picture = NIL(GpuLowering->:w, FrameView->:v, SceneCmd->:c, SlotNow:n, Blit:b, int64:z, int64:opacity) never fails {
+    bool:moves = raw only_moves(n.m);
+    int64:dx = is (moves) : (n.m.dx >> 16i64) << 6i64 : 0i64;
+    int64:dy = is (moves) : (n.m.dy >> 16i64) << 6i64 : 0i64;
+    GpuSprite:r = GpuSprite{ box: raw rect_q6(c.box, dx, dy), from_x0: b.from_x << 16i64, from_y0: b.from_y << 16i64, from_x1: (b.from_x + b.w) << 16i64, from_y1: (b.from_y + b.h) << 16i64,
+                             radii: raw corners_q6(c.radii), tint: raw all_of(opacity), smooth: false, z: z, slot: is (moves) : 0i64 : raw slot_for(w, v, c.slot) };
+    if (b.whole) { r.from_x0 = b.x; r.from_y0 = b.y; r.from_x1 = b.w; r.from_y1 = b.h; r.smooth = c.smooth || (c.kind == SceneKind.Widget); }
+    discard(raw add_sprite(@w.d, r));
+    pass NIL;
+};
+// The frame that a video has now. Its size may change from one to the next, so that parts of it are given in 65,536ths.
+func:write_video = NIL(GpuLowering->:w, Scene->:s, FrameView->:v, BatchItem->:item) never fails {
+    SceneCmd->:c = @s.cmds[item.cmd];
+    SlotNow:n = v.slots[c.slot];
+    Blit:b = NO_BLIT;
+    b.whole = true;
+    bool:all = ((c.source_x0 == c.source_x1) || (c.source_y0 == c.source_y1));
+    b.x = is (all) : 0i64 : c.source_x0;
+    b.y = is (all) : 0i64 : c.source_y0;
+    b.w = is (all) : 65536i64 : c.source_x1;
+    b.h = is (all) : 65536i64 : c.source_y1;
+    drop write_picture(w, v, c, n, b, raw depth_of(item.cmd), ((c.opacity * n.opacity) + 127i64) / 255i64);
+    pass NIL;
+};
+func:write_widget = NIL(GpuLowering->:w, Scene->:s, FrameView->:v, BatchItem->:item) never fails {
+    SceneCmd->:c = @s.cmds[item.cmd];
+    SlotNow:n = v.slots[c.slot];
+    PixelBox:b = raw moved_box(PixelBox{ x0: c.box.x0 >> 6i64, y0: c.box.y0 >> 6i64, x1: c.box.x1 >> 6i64, y1: c.box.y1 >> 6i64 }, n.m.dx >> 16i64, n.m.dy >> 16i64);
+    int64:at = raw add_params(@w.d, s.params[c.from...(c.from + c.count)]);
+    discard(raw add_custom(@w.d, GpuCustom{ box: raw rect_px(b), params_at: at, params_bytes: c.count, time_us: c.time_us, z: raw depth_of(item.cmd) }));
+    pass NIL;
+};
+
+func:records_so_far = int64(GpuFrameDesc->:d, GpuBatchKind:k) never fails {
+    pick (k) {
+        (GpuBatchKind.Opaque) { pass d.opaques.count / OPAQUE_WORDS; },
+        (GpuBatchKind.RRect) { pass d.rrects.count / RRECT_WORDS; },
+        (GpuBatchKind.Shadow) { pass d.shadows.count / SHADOW_WORDS; },
+        (GpuBatchKind.Glyph) { pass d.glyphs.count / GLYPH_WORDS; },
+        (GpuBatchKind.Sprite, GpuBatchKind.External) { pass d.sprites.count / SPRITE_WORDS; },
+        (GpuBatchKind.Path, GpuBatchKind.PathMask) { pass d.paths.count / PATH_WORDS; },
+        (GpuBatchKind.Custom) { pass d.customs.count; },
+        (GpuBatchKind.Slug) { pass d.slugs.count / SLUG_WORDS; },
+        (*) { pass 0i64; }
+    }
+};
+func:page_number = int64(GpuLowering->:w, int64:page) never fails { pass is ((page >= 1i64) && (page <= w.pages.count)) : w.pages[raw between(page - 1i64, 0i64, 16777216i64)] : 0i64; };
+
+// The second half: the records, in the order of their batches. The device has the pages now, and `w.pages` its numbers of them.
+pub func:write_for_gpu = NIL(GpuLowering->:w, Assets->:assets, Scene->:s, FrameView->:v, Supplies->:u) never fails {
+    int64:i = 0i64;
+    while (i < w.packs.count) decreases (w.packs.count - i) {
+        BatchDraft:p = w.packs[i];
+        i = i + 1i64;
+        GpuBatch:b = p.b;
+        if ((b.kind == GpuBatchKind.Layer) || (b.kind == GpuBatchKind.LayerMask)) { discard(raw add_batch(@w.d, b)); continue; }
+        b.page_a = raw page_number(w, p.b.page_a);
+        b.page_b = raw page_number(w, p.b.page_b);
+        if (b.kind == GpuBatchKind.Slug) { b.page_a = w.curve_page; b.page_b = w.band_page; if ((b.page_a == 0i64) || (b.page_b == 0i64)) { continue; } }
+        // There was no room for a page: what is on it isn't drawn
+        if (((p.b.page_a != 0i64) && (b.page_a == 0i64)) || ((p.b.page_b != 0i64) && (b.page_b == 0i64))) { continue; }
+        b.first = raw records_so_far(@w.d, b.kind);
+        int64:k = p.first;
+        while (k >= 0i64) unbounded {
+            BatchItem:item = w.items[k];
+            k = item.next;
+            pick (b.kind) {
+                (GpuBatchKind.Opaque) { drop write_core(w, s, v, @item); },
+                (GpuBatchKind.RRect) { drop write_quad(w, s, v, @item); },
+                (GpuBatchKind.Shadow) { drop write_shadow(w, s, v, @item); },
+                (GpuBatchKind.External) { drop write_video(w, s, v, @item); },
+                (GpuBatchKind.Slug) { drop write_curves(w, assets, s, v, @item); },
+                (GpuBatchKind.Custom) { drop write_widget(w, s, v, @item); },
+                (*) { drop write_blits(w, s, v, u, is (b.kind == GpuBatchKind.PathMask) : GpuBatchKind.Path : b.kind, @item); }
+            }
+        }
+        b.count = (raw records_so_far(@w.d, b.kind)) - b.first;
+        if (b.count > 0i64) { discard(raw add_batch(@w.d, b)); }
+    }
+    pass NIL;
+};

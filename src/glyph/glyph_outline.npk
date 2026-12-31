@@ -1,0 +1,165 @@
+mod:glyph_outline;
+
+// The outline of a glyph as words of this library, with y going down, in 1/64 of a font unit; and made bolder, for fonts without a bold face.
+use "../contracts/geometry.npk".*;
+use "../contracts/scene.npk".{OUT_MOVE, OUT_LINE, OUT_QUAD, OUT_CUBIC, OUT_CLOSE};
+use "../scene/outline_words.npk".*;
+use "../../../npktext-shape/src/contracts/outline_paint_sink.npk".{OutlineCmd, OutlineOp};
+use "../../../npktext-shape/src/contracts/errors.npk".*;
+use "../../../npktext-shape/src/contracts/handles.npk".{FontId};
+use "../../../npktext-shape/src/session/shape_session.npk".{ShapeSession, font_place};
+use "../../../npktext-shape/src/sfnt/outlines_cff.npk".{glyph_outline};
+
+pub struct:GlyphLines = { List<OutlineCmd>:cmds; List<int32>:words; List<int64>:ends; List<PointQ6>:points; };
+pub func:glyph_lines = GlyphLines() never fails { pass GlyphLines{ cmds: raw list_init::<OutlineCmd>(256i64), words: raw list_init::<int32>(256i64), ends: raw list_init::<int64>(8i64), points: raw list_init::<PointQ6>(8i64) }; };
+
+// Reads one into `words`. False for a glyph that has none.
+pub func:read_outline = bool(ShapeSession->:fonts, int64:font, uint32:glyph, GlyphLines->:g) never fails {
+    drop list_clear(@g.words);
+    int64:n = 0i64;
+    int64:tries = 2i64;
+    while (tries > 0i64) decreases tries {
+        tries = tries - 1i64;
+        Result<int64>:r = glyph_outline(fonts, FontId{ i: font }, glyph, g.cmds[0i64...g.cmds.count]);
+        n = r ?| 0i64;
+        if (n <= g.cmds.count) { break; }
+        while (g.cmds.count < n) decreases (n - g.cmds.count) { drop list_push(@g.cmds, OutlineCmd{ op: OutlineOp.Close, x1: 0i32, y1: 0i32, x2: 0i32, y2: 0i32, x: 0i32, y: 0i32 }); }
+    }
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        OutlineCmd:c = g.cmds[i];
+        pick (c.op) {
+            (OutlineOp.MoveTo) { drop put_move(@g.words, c.x => int64, -(c.y => int64)); },
+            (OutlineOp.LineTo) { drop put_line(@g.words, c.x => int64, -(c.y => int64)); },
+            (OutlineOp.QuadTo) { drop put_quad(@g.words, c.x1 => int64, -(c.y1 => int64), c.x => int64, -(c.y => int64)); },
+            (OutlineOp.CubicTo) { drop put_cubic(@g.words, c.x1 => int64, -(c.y1 => int64), c.x2 => int64, -(c.y2 => int64), c.x => int64, -(c.y => int64)); },
+            (OutlineOp.Close) { drop put_close(@g.words); }
+        }
+        i = i + 1i64;
+    }
+    pass (n > 0i64);
+};
+pub func:units_of_font = int64(ShapeSession->:fonts, int64:font) never fails {
+    int64:k = raw font_place(fonts, FontId{ i: font });
+    if (k == 0i64) { pass 0i64; }
+    pass (raw between(fonts.faces[fonts.fonts[k].face].units_per_em, 16i64, 16384i64));
+};
+
+// From the units of read_outline to pixels, for a size in 64ths of a pixel and an origin at (x, y) in the same.
+pub func:glyph_matrix = Transform(int64:size, int64:units, int64:x, int64:y, bool:slanted) pure never fails {
+    int64:k = ((size << 20i64) + (units / 2i64)) / units;
+    // y goes down: what is above the line has a negative one
+    pass Transform{ xx: k, yx: is (slanted) : -((k * 13930i64) >> 16i64) : 0i64, xy: 0i64, yy: k, dx: x << 10i64, dy: y << 10i64 };
+};
+
+// --- Bolder
+
+#[derive(Copy)]
+struct:Way = { int64:x; int64:y; int64:length; };       // a direction with 16 fractional bits
+func:root = int64(int64:v) pure never fails {
+    if (v <= 0i64) { pass 0i64; }
+    int64:x = 1i64;
+    int64:t = v;
+    while (t > 3i64) decreases t { t = t >> 2i64; x = x << 1i64; }
+    x = x << 1i64;
+    int64:n = 40i64;
+    while (n > 0i64) decreases n {
+        n = n - 1i64;
+        int64:y = (x + (v / x)) >> 1i64;
+        if (y >= x) { pass x; }
+        x = y;
+    }
+    pass x;
+};
+func:way = Way(int64:dx, int64:dy) pure never fails {
+    int64:n = raw root((dx * dx) + (dy * dy));
+    if (n == 0i64) { pass Way{ x: 0i64, y: 0i64, length: 0i64 }; }
+    pass Way{ x: (dx << 16i64) / n, y: (dy << 16i64) / n, length: n };
+};
+
+// Moves every point of the outline outwards by half of `strength`, all in the outline's units, as FreeType does it: the points lie on the line between the directions before and behind them. Where two
+// of them are close, they don't go farther than half of what is between them.
+pub func:embolden = NIL(GlyphLines->:g, int64:strength) never fails {
+    int64:half = strength / 2i64;
+    // Which side is outside: the one that makes the whole larger
+    int64:area = 0i64;
+    int64:i = 0i64;
+    int64:px = 0i64;
+    int64:py = 0i64;
+    int64:sx = 0i64;
+    int64:sy = 0i64;
+    while (i < g.words.count) decreases (g.words.count - i) {
+        int64:n = raw points_after(g.words[i]);
+        if (n < 0i64) { pass NIL; }
+        if (g.words[i] == OUT_CLOSE) { area = area + (((px * sy) - (sx * py)) >> 8i64); px = sx; py = sy; }
+        int64:k = 0i64;
+        while (k + 1i64 < n) decreases (n - k) {
+            int64:x = g.words[i + 1i64 + k] => int64;
+            int64:y = g.words[i + 2i64 + k] => int64;
+            if (g.words[i] == OUT_MOVE) { sx = x; sy = y; } else { area = area + (((px * y) - (x * py)) >> 8i64); }
+            px = x;
+            py = y;
+            k = k + 2i64;
+        }
+        i = i + 1i64 + n;
+    }
+    // Each contour alone: the places of its points
+    i = 0i64;
+    drop list_clear(@g.ends);
+    while (i <= g.words.count) decreases (g.words.count + 1i64 - i) {
+        bool:ends_here = (i == g.words.count);
+        if (!ends_here) { ends_here = (g.words[i] == OUT_MOVE); }
+        if (ends_here && (g.ends.count > 1i64)) { drop move_points(g, is (area > 0i64) : half : -half); }
+        if (ends_here) { drop list_clear(@g.ends); }
+        if (i == g.words.count) { break; }
+        int64:n = raw points_after(g.words[i]);
+        int64:k = 0i64;
+        while (k + 1i64 < n) decreases (n - k) { drop list_push(@g.ends, i + 1i64 + k); k = k + 2i64; }
+        i = i + 1i64 + n;
+    }
+    pass NIL;
+};
+func:move_points = NIL(GlyphLines->:g, int64:half) never fails {
+    int64:n = g.ends.count;
+    // A contour that comes back to where it began has that point twice
+    bool:twice = ((g.words[g.ends[0i64]] == g.words[g.ends[n - 1i64]]) && (g.words[g.ends[0i64] + 1i64] == g.words[g.ends[n - 1i64] + 1i64]));
+    if (twice) { n = n - 1i64; }
+    if (n < 2i64) { pass NIL; }
+    drop list_clear(@g.points);
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) { drop list_push(@g.points, PointQ6{ x: g.words[g.ends[k]] => int64, y: g.words[g.ends[k] + 1i64] => int64 }); k = k + 1i64; }
+    int64:strength = is (half < 0i64) : -half : half;
+    k = 0i64;
+    while (k < n) decreases (n - k) {
+        PointQ6:c = g.points[k];
+        // The nearest points before and behind that aren't at the same place
+        Way:a = raw way(0i64, 0i64);
+        Way:b = a;
+        int64:j = 1i64;
+        while ((j < n) && (a.length == 0i64)) decreases (n - j) { PointQ6:p = g.points[(k + n - j) % n]; a = raw way(c.x - p.x, c.y - p.y); j = j + 1i64; }
+        j = 1i64;
+        while ((j < n) && (b.length == 0i64)) decreases (n - j) { PointQ6:p = g.points[(k + j) % n]; b = raw way(p.x - c.x, p.y - c.y); j = j + 1i64; }
+        int64:mx = 0i64;
+        int64:my = 0i64;
+        int64:d = ((a.x * b.x) + (a.y * b.y)) >> 16i64;             // the cosine of the turn
+        if (d > -61440i64) {
+            // Across both directions, and longer the sharper the corner is
+            int64:x = is (half < 0i64) : -(a.y + b.y) : a.y + b.y;
+            int64:y = is (half < 0i64) : a.x + b.x : -(a.x + b.x);
+            int64:q = 65536i64 + d;
+            int64:least = raw lower_of(a.length, b.length);
+            int64:turn = ((a.x * b.y) - (a.y * b.x)) >> 16i64;
+            int64:inwards = is (half < 0i64) : turn : -turn;        // above 0 in a corner that the outline goes around from the inside
+            if (strength * inwards <= least * q) { mx = (strength * x) / q; my = (strength * y) / q; }
+            else { mx = (least * x) / inwards; my = (least * y) / inwards; }
+        }
+        g.words[g.ends[k]] = (raw between(c.x + mx, -2147483647i64, 2147483647i64)) =>! int32;
+        g.words[g.ends[k] + 1i64] = (raw between(c.y + my, -2147483647i64, 2147483647i64)) =>! int32;
+        k = k + 1i64;
+    }
+    if (twice) {
+        g.words[g.ends[n]] = g.words[g.ends[0i64]];
+        g.words[g.ends[n] + 1i64] = g.words[g.ends[0i64] + 1i64];
+    }
+    pass NIL;
+};

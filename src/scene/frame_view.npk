@@ -1,0 +1,224 @@
+mod:frame_view;
+
+// A scene at one moment: where its slots are, what its clips leave, and which pixels each command may change. Both renderers are fed from this, and what has changed since the last frame is found with it.
+use "../contracts/geometry.npk".*;
+use "../contracts/scene.npk".*;
+use "../assets/keys.npk".*;
+
+// A clip as it is on the target. `round` with the corners of `edge`.
+#[derive(Copy)]
+pub struct:SeenClip = { PixelBox:box; bool:round; BoxQ6:edge; Corners:radii; };
+
+// What a command has to do with the picture: its number, what it may change, and a key of everything that decides how. 0 for what counts with something else, like what is in a mask.
+#[derive(Copy)]
+pub struct:Seen = { PixelBox:box; uint64:key; };
+
+pub struct:FrameView = {
+    List<SlotNow>:slots;
+    List<SeenClip>:clips;
+    List<Seen>:cmds;            // one for each command of the scene. Nothing has to be drawn for one whose box is empty
+    List<int64>:mates;          // of a layer or mask, the number of its Pop
+    List<int64>:open;           // while it is made
+    List<int64>:turns;          // see look_at
+};
+pub func:frame_view = FrameView() never fails {
+    pass FrameView{ slots: raw list_init::<SlotNow>(4i64), clips: raw list_init::<SeenClip>(8i64), cmds: raw list_init::<Seen>(16i64), mates: raw list_init::<int64>(16i64), open: raw list_init::<int64>(4i64), turns: raw list_init::<int64>(16i64) };
+};
+
+// --- Slots
+
+// The part of a period that is over, with 32 fractional bits.
+func:part_of_period = int64(SceneSlot:q, int64:now_ns) pure never fails {
+    int64:t = (now_ns & 4611686018427387903i64) % q.period_ns;
+    t = (t + (q.phase_ns % q.period_ns) + q.period_ns) % q.period_ns;
+    pass ((((t => int128) << 32i128) / (q.period_ns => int128)) =>! int64);
+};
+// From 0 to 65536 and back again, as softly as a wheel seen from the side.
+func:swing_at = int64(int64:part) pure never fails { SineCosine:a = raw sine_cosine(part); pass ((ONE_Q32 - a.cosine) + 65536i64) >> 17i64; };
+
+// Where one is by itself. `hosts` are what the caller has said of its own.
+pub func:slot_alone = SlotNow(SceneSlot:q, fixed SlotNow[]:hosts, int64:now_ns) never fails {
+    SlotNow:r = SLOT_RESTS;
+    pick (q.kind) {
+        (SlotKind.Still) { r.m = q.matrix; },
+        (SlotKind.Spin) { r.m = raw turned_around(raw part_of_period(q, now_ns), q.middle); },
+        (SlotKind.Slide) {
+            int64:k = raw swing_at(raw part_of_period(q, now_ns));
+            r.m.dx = (q.amount_x * k) >> 6i64;
+            r.m.dy = (q.amount_y * k) >> 6i64;
+        },
+        (SlotKind.March) {
+            int64:k = (raw part_of_period(q, now_ns)) >> 16i64;
+            r.m.dx = (q.amount_x * k) >> 6i64;
+            r.m.dy = (q.amount_y * k) >> 6i64;
+        },
+        (SlotKind.Pulse) { r.opacity = q.high - ((((q.high - q.low) * (raw swing_at(raw part_of_period(q, now_ns)))) + 32768i64) >> 16i64); },
+        (SlotKind.Blink) { r.opacity = is ((raw part_of_period(q, now_ns)) < 2147483648i64) : q.high : q.low; },
+        (SlotKind.Host) {
+            if ((q.host >= 0i64) && (q.host < hosts.len)) {
+                r = hosts[q.host];
+                if (!q.turns) { r.m.xx = ONE_Q32; r.m.yy = ONE_Q32; r.m.xy = 0i64; r.m.yx = 0i64; }
+            }
+        }
+    }
+    pass r;
+};
+pub func:place_slots = NIL(Scene->:s, fixed SlotNow[]:hosts, int64:now_ns, List<SlotNow>->:out) never fails {
+    drop list_clear(out);
+    int64:i = 0i64;
+    while (i < s.slots.count) decreases (s.slots.count - i) {
+        SlotNow:r = SLOT_RESTS;
+        if (i > 0i64) {
+            r = raw slot_alone(s.slots[i], hosts, now_ns);
+            int64:p = s.slots[i].parent;
+            if ((p > 0i64) && (p < i)) {
+                SlotNow:around = (<-out)[p];
+                r.m = raw affine_then(r.m, around.m);
+                r.opacity = ((r.opacity * around.opacity) + 127i64) / 255i64;
+            }
+        }
+        // What only moves goes to whole pixels, so that text and edges stay as sharp as they are
+        if (raw only_moves(r.m)) { r.m.dx = ((r.m.dx + 32768i64) >> 16i64) << 16i64; r.m.dy = ((r.m.dy + 32768i64) >> 16i64) << 16i64; }
+        drop list_push(out, r);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// When a scene looks different without anything being said: `now_ns` while something moves, a later moment when the next thing that happens is the blink of a caret, and -1 for one that stays as it is.
+pub func:next_change = int64(Scene->:s, int64:now_ns) never fails {
+    int64:first = -1i64;
+    int64:i = 1i64;
+    while (i < s.slots.count) decreases (s.slots.count - i) {
+        SceneSlot:q = s.slots[i];
+        pick (q.kind) {
+            (SlotKind.Spin, SlotKind.Slide, SlotKind.March, SlotKind.Pulse) { pass now_ns; },
+            (SlotKind.Blink) {
+                int64:t = ((now_ns & 4611686018427387903i64) + (q.phase_ns % q.period_ns) + q.period_ns) % q.period_ns;
+                int64:half = (q.period_ns + 1i64) / 2i64;
+                int64:at = now_ns + (is (t < half) : half - t : q.period_ns - t);
+                if ((first < 0i64) || (at < first)) { first = at; }
+            },
+            (*) { }
+        }
+        i = i + 1i64;
+    }
+    pass first;
+};
+
+// --- Clips
+
+func:place_clips = NIL(Scene->:s, FrameView->:v) never fails {
+    drop list_clear(@v.clips);
+    int64:i = 0i64;
+    while (i < s.clips.count) decreases (s.clips.count - i) {
+        SceneClip:c = s.clips[i];
+        Transform:m = v.slots[c.slot].m;
+        SeenClip:r = SeenClip{ box: c.box, round: c.round, edge: c.edge, radii: c.radii };
+        // Clips are only in slots that move; the nearest whole pixel is where a clip goes
+        int64:dx = (m.dx + 32768i64) >> 16i64;
+        int64:dy = (m.dy + 32768i64) >> 16i64;
+        if ((dx | dy) != 0i64) {
+            r.box = raw moved_box(r.box, dx, dy);
+            r.edge = BoxQ6{ x0: r.edge.x0 + (dx << 6i64), y0: r.edge.y0 + (dy << 6i64), x1: r.edge.x1 + (dx << 6i64), y1: r.edge.y1 + (dy << 6i64) };
+        }
+        if (i > 0i64) {
+            SeenClip:around = v.clips[c.parent];
+            r.box = raw common_box(r.box, around.box);
+            if (!r.round) { r.round = around.round; r.edge = around.edge; r.radii = around.radii; }
+        }
+        // Corners that nothing is left of aren't worth a clip
+        if (r.round) { if (raw is_inside_corners(r.box, r.edge, r.radii)) { r.round = false; } }
+        drop list_push(@v.clips, r);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+func:is_inside_corners = bool(PixelBox:b, BoxQ6:e, Corners:r) pure never fails {
+    int64:left = raw higher_of(r.top_left, r.bottom_left);
+    int64:right = raw higher_of(r.top_right, r.bottom_right);
+    int64:top = raw higher_of(r.top_left, r.top_right);
+    int64:bottom = raw higher_of(r.bottom_left, r.bottom_right);
+    BoxQ6:q = raw in_64ths(b);
+    if ((q.x0 < e.x0) || (q.y0 < e.y0) || (q.x1 > e.x1) || (q.y1 > e.y1)) { pass false; }
+    pass (((q.x0 >= e.x0 + left) && (q.x1 <= e.x1 - right)) || ((q.y0 >= e.y0 + top) && (q.y1 <= e.y1 - bottom)));
+};
+
+// --- Commands
+
+func:key_of_slot = uint64(uint64:k, SlotNow:n) pure never fails {
+    if ((raw only_moves(n.m)) && (n.opacity == 255i64)) { pass (raw key_two(k, n.m.dx, n.m.dy)); }
+    pass (raw key_and(raw key_and(raw key_and(raw key_and(raw key_two(k, n.m.dx, n.m.dy), n.m.xx), n.m.yx), n.m.xy), n.m.yy + n.opacity));
+};
+func:key_of_place = uint64(uint64:k, SeenClip->:c, PixelBox:box) never fails {
+    uint64:h = raw key_two(raw key_two(k, box.x0, box.y0), box.x1, box.y1);
+    if (c.round) { h = raw key_two(raw key_two(raw key_two(raw key_two(h, c.edge.x0, c.edge.y0), c.edge.x1, c.edge.y1), c.radii.top_left, c.radii.top_right), c.radii.bottom_right, c.radii.bottom_left); }
+    pass h;
+};
+
+// Works out where everything is. `v.turns` may have a number for each command, which changes when what the command shows does: the pixels of a picture lie elsewhere.
+pub func:look_at = NIL(Scene->:s, fixed SlotNow[]:hosts, int64:now_ns, FrameView->:v) never fails {
+    drop place_slots(s, hosts, now_ns, @v.slots);
+    drop place_clips(s, v);
+    drop list_clear(@v.cmds);
+    drop list_clear(@v.mates);
+    drop list_clear(@v.open);
+    int64:i = 0i64;
+    while (i < s.cmds.count) decreases (s.cmds.count - i) {
+        SceneCmd->:c = @s.cmds[i];
+        Seen:q = Seen{ box: NOWHERE, key: 0u64 };
+        drop list_push(@v.mates, i);
+        if (c.kind == SceneKind.Pop) {
+            // Only now is known how large what it closes is
+            int64:o = -1i64;
+            if (v.open.count > 0i64) { o = v.open[v.open.count - 1i64]; drop list_truncate(@v.open, v.open.count - 1i64); }
+            if (o >= 0i64) {
+                v.mates[o] = i;
+                drop close_group(s, v, o, i);
+            }
+            drop list_push(@v.cmds, q);
+            i = i + 1i64;
+            continue;
+        }
+        SlotNow:n = v.slots[c.slot];
+        SeenClip->:around = @v.clips[c.clip];
+        uint64:own = c.key;
+        if (i < v.turns.count) { if (v.turns[i] != 0i64) { own = raw key_and(c.key, v.turns[i]); } }
+        if ((c.kind == SceneKind.Layer) || (c.kind == SceneKind.Mask)) {
+            drop list_push(@v.open, i);
+            q.key = raw key_of_slot(own, n);
+            q.box = around.box;
+        }
+        else if (n.opacity > 0i64) {
+            q.box = raw common_box(raw affine_bounds(n.m, c.bounds), around.box);
+            if (!(raw is_nowhere(q.box))) { q.key = raw key_of_place(raw key_of_slot(own, n), around, q.box); }
+        }
+        drop list_push(@v.cmds, q);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Joins what is in a layer or mask, from the command `from` to its Pop.
+func:close_group = NIL(Scene->:s, FrameView->:v, int64:from, int64:to) never fails {
+    PixelBox:all = NOWHERE;
+    uint64:k = v.cmds[from].key;
+    bool:mask = (s.cmds[from].kind == SceneKind.Mask);
+    int64:i = from + 1i64;
+    while (i < to) decreases (to - i) {
+        Seen:q = v.cmds[i];
+        bool:inner_mask = (s.cmds[i].kind == SceneKind.Mask);
+        if (!inner_mask) { all = raw joined_box(all, q.box); }
+        // What is in a mask decides about all of the layer around it, and counts with that
+        if (mask) { k = raw key_with(k, q.key); v.cmds[i].key = 0u64; }
+        else if (inner_mask) { k = raw key_with(k, q.key); v.cmds[i].key = 0u64; }
+        // The commands inside of a group have been joined when that was closed
+        int64:mate = v.mates[i];
+        i = is (mate > i) : mate + 1i64 : i + 1i64;
+    }
+    PixelBox:clip = v.cmds[from].box;
+    if ((!mask) && (s.cmds[from].sigma <= 0i64)) { clip = raw common_box(all, clip); }
+    v.cmds[from].box = clip;
+    v.cmds[from].key = is (raw is_nowhere(clip)) : 0u64 : raw key_two(raw key_two(k, clip.x0, clip.y0), clip.x1, clip.y1);
+    pass NIL;
+};

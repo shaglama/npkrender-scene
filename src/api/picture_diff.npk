@@ -1,0 +1,80 @@
+mod:picture_diff;
+
+// Two pictures of the same size next to each other: how far apart they are, and where. For tests of whoever draws scenes.
+#[derive(Copy)]
+pub struct:PictureDiff = {
+    int64:most;                 // the largest difference of a channel, 0 to 255
+    int64:pixels;               // how many are different at all
+    int64:psnr;                 // the peak signal to noise ratio, in hundredths of a decibel, or SAME
+};
+pub fixed int64:SAME = 1000000i64;
+
+// The logarithm to the base 2 of a number from 1 on, with 32 fractional bits, within 2^-28.
+pub func:log2_q32 = int64(int64:v) pure never fails {
+    int64:high = 0i64;
+    int64:t = v;
+    while (t > 1i64) decreases t { t = t >> 1i64; high = high + 1i64; }
+    // The rest is from 1 to 2, with 62 fractional bits; it is squared for one more bit each time
+    int128:x = (v => int128) << ((62i64 - high) => int128);
+    int64:r = high << 32i64;
+    int64:bit = 2147483648i64;
+    while (bit > 0i64) decreases bit {
+        x = (x * x) >> 62i128;
+        if ((x >> 63i128) != 0i128) { x = x >> 1i128; r = r | bit; }
+        bit = bit >> 1i64;
+    }
+    pass r;
+};
+// 10 log10(a / b), in hundredths.
+func:decibels = int64(int64:a, int64:b) pure never fails {
+    int64:v = (raw log2_q32(a)) - (raw log2_q32(b));
+    // 1000 log10(2), with 16 fractional bits
+    pass (((((v => int128) * 19728302i128) + 140737488355328i128) >> 48i128) =>! int64);
+};
+
+// Pixels of four bytes. The shorter one says how many there are.
+pub func:compare_pictures = PictureDiff(fixed uint8[]:a, fixed uint8[]:b) never fails {
+    PictureDiff:d = PictureDiff{ most: 0i64, pixels: 0i64, psnr: SAME };
+    int64:n = (is (a.len < b.len) : a.len : b.len) / 4i64;
+    int64:sum = 0i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:most = 0i64;
+        int64:k = 0i64;
+        while (k < 4i64) decreases (4i64 - k) {
+            int64:e = (a[(4i64 * i) + k] => int64) - (b[(4i64 * i) + k] => int64);
+            if (e < 0i64) { e = -e; }
+            sum = sum + (e * e);
+            if (e > most) { most = e; }
+            k = k + 1i64;
+        }
+        if (most > 0i64) { d.pixels = d.pixels + 1i64; }
+        if (most > d.most) { d.most = most; }
+        i = i + 1i64;
+    }
+    if (sum > 0i64) { d.psnr = raw decibels(260100i64 * n, sum); }
+    pass d;
+};
+// Where they differ, for eyes: black where they are the same, and brighter and redder the farther apart they are. Pixels of four bytes, blue first.
+pub func:heat_map = bool(fixed uint8[]:a, fixed uint8[]:b, uint8[]:out) never fails {
+    if ((a.len != b.len) || (out.len < a.len)) { pass false; }
+    int64:i = 0i64;
+    while (i + 4i64 <= a.len) decreases (a.len - i) {
+        int64:most = 0i64;
+        int64:k = 0i64;
+        while (k < 4i64) decreases (4i64 - k) {
+            int64:e = (a[i + k] => int64) - (b[i + k] => int64);
+            if (e < 0i64) { e = -e; }
+            if (e > most) { most = e; }
+            k = k + 1i64;
+        }
+        // One step can be seen already
+        int64:heat = is (most == 0i64) : 0i64 : 48i64 + (8i64 * most);
+        out[i] = (is (heat > 512i64) : (is (heat > 767i64) : 255i64 : heat - 512i64) : 0i64) =>! uint8;
+        out[i + 1i64] = (is (heat > 256i64) : (is (heat > 511i64) : 255i64 : heat - 256i64) : 0i64) =>! uint8;
+        out[i + 2i64] = (is (heat > 255i64) : 255i64 : heat) =>! uint8;
+        out[i + 3i64] = 255u8;
+        i = i + 4i64;
+    }
+    pass true;
+};

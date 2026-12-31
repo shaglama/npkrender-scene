@@ -1,0 +1,199 @@
+mod:geometry;
+
+// Places and sizes. y goes down. Names that end in Q6 have 6 fractional bits, so that 64 is one; what is said to be logical is in the units of a program, of which there are `scale_120` / 120 pixels
+// each, and everything else is in pixels of the target.
+
+pub fixed int64:FARTHEST = 16777216i64;         // 262,144 pixels in 64ths: what lies farther out is taken to be there
+
+#[derive(Copy)]
+pub struct:PointQ6 = { int64:x; int64:y; };
+
+#[derive(Copy)]
+pub struct:BoxQ6 = { int64:x0; int64:y0; int64:x1; int64:y1; };
+
+// Whole pixels, from x0 to before x1. Empty unless x0 < x1 and y0 < y1.
+#[derive(Copy)]
+pub struct:PixelBox = { int64:x0; int64:y0; int64:x1; int64:y1; };
+pub fixed PixelBox:NOWHERE = PixelBox{ x0: 0i64, y0: 0i64, x1: 0i64, y1: 0i64 };
+pub fixed PixelBox:EVERYWHERE = PixelBox{ x0: -262144i64, y0: -262144i64, x1: 262144i64, y1: 262144i64 };
+
+#[derive(Copy)]
+pub struct:Corners = { int64:top_left; int64:top_right; int64:bottom_right; int64:bottom_left; };
+pub fixed Corners:SQUARE = Corners{ top_left: 0i64, top_right: 0i64, bottom_right: 0i64, bottom_left: 0i64 };
+pub func:all_corners = Corners(int64:r) pure never fails { pass Corners{ top_left: r, top_right: r, bottom_right: r, bottom_left: r }; };
+
+#[derive(Copy)]
+pub struct:Edges = { int64:top; int64:right; int64:bottom; int64:left; };
+pub fixed Edges:NO_EDGES = Edges{ top: 0i64, right: 0i64, bottom: 0i64, left: 0i64 };
+pub func:all_edges = Edges(int64:w) pure never fails { pass Edges{ top: w, right: w, bottom: w, left: w }; };
+
+pub func:lower_of = int64(int64:a, int64:b) pure never fails { pass (is (a < b) : a : b); };
+pub func:higher_of = int64(int64:a, int64:b) pure never fails { pass (is (a > b) : a : b); };
+pub func:between = int64(int64:v, int64:low, int64:high) pure never fails { pass (is (v < low) : low : (is (v > high) : high : v)); };
+pub func:near_enough = int64(int64:v) pure never fails { pass (is (v < -FARTHEST) : -FARTHEST : (is (v > FARTHEST) : FARTHEST : v)); };
+
+pub func:is_nowhere = bool(PixelBox:r) pure never fails { pass ((r.x0 >= r.x1) || (r.y0 >= r.y1)); };
+pub func:common_box = PixelBox(PixelBox:a, PixelBox:b) pure never fails {
+    PixelBox:r = PixelBox{ x0: raw higher_of(a.x0, b.x0), y0: raw higher_of(a.y0, b.y0), x1: raw lower_of(a.x1, b.x1), y1: raw lower_of(a.y1, b.y1) };
+    pass (is (raw is_nowhere(r)) : NOWHERE : r);
+};
+// The smallest one that has both.
+pub func:joined_box = PixelBox(PixelBox:a, PixelBox:b) pure never fails {
+    if (raw is_nowhere(a)) { pass b; }
+    if (raw is_nowhere(b)) { pass a; }
+    pass PixelBox{ x0: raw lower_of(a.x0, b.x0), y0: raw lower_of(a.y0, b.y0), x1: raw higher_of(a.x1, b.x1), y1: raw higher_of(a.y1, b.y1) };
+};
+pub func:boxes_meet = bool(PixelBox:a, PixelBox:b) pure never fails { pass ((a.x0 < b.x1) && (b.x0 < a.x1) && (a.y0 < b.y1) && (b.y0 < a.y1)); };
+pub func:box_has = bool(PixelBox:around, PixelBox:b) pure never fails { pass ((around.x0 <= b.x0) && (around.y0 <= b.y0) && (around.x1 >= b.x1) && (around.y1 >= b.y1)); };
+pub func:same_box = bool(PixelBox:a, PixelBox:b) pure never fails { pass ((a.x0 == b.x0) && (a.y0 == b.y0) && (a.x1 == b.x1) && (a.y1 == b.y1)); };
+pub func:moved_box = PixelBox(PixelBox:a, int64:dx, int64:dy) pure never fails { pass PixelBox{ x0: a.x0 + dx, y0: a.y0 + dy, x1: a.x1 + dx, y1: a.y1 + dy }; };
+pub func:grown_box = PixelBox(PixelBox:a, int64:by) pure never fails { pass PixelBox{ x0: a.x0 - by, y0: a.y0 - by, x1: a.x1 + by, y1: a.y1 + by }; };
+
+// The pixels that a box touches.
+pub func:pixels_around = PixelBox(BoxQ6:b) pure never fails {
+    pass PixelBox{ x0: (raw near_enough(b.x0)) >> 6i64, y0: (raw near_enough(b.y0)) >> 6i64, x1: ((raw near_enough(b.x1)) + 63i64) >> 6i64, y1: ((raw near_enough(b.y1)) + 63i64) >> 6i64 };
+};
+pub func:in_64ths = BoxQ6(PixelBox:b) pure never fails { pass BoxQ6{ x0: b.x0 << 6i64, y0: b.y0 << 6i64, x1: b.x1 << 6i64, y1: b.y1 << 6i64 }; };
+
+// --- From logical units to pixels
+
+pub fixed int64:LEAST_SCALE = 30i64;
+pub fixed int64:MOST_SCALE = 1920i64;           // 16 pixels for one unit
+
+// The nearest line between two pixels, and the lower one of two that are as near: places that are the same before are the same after it, so that what touches goes on touching.
+pub func:pixel_edge = int64(int64:logical_q6, int64:scale_120) pure never fails {
+    int64:v = ((raw near_enough(logical_q6)) * scale_120) + 3840i64;
+    pass (v / 7680i64) - (is ((v % 7680i64) < 0i64) : 1i64 : 0i64);
+};
+// The same without going to a whole pixel, in 64ths.
+pub func:in_pixels = int64(int64:logical_q6, int64:scale_120) pure never fails {
+    int64:v = (raw near_enough(logical_q6)) * scale_120;
+    pass (is (v < 0i64) : -((60i64 - v) / 120i64) : ((v + 60i64) / 120i64));
+};
+
+// --- Matrices
+
+// (xx X + yx Y + dx, xy X + yy Y + dy) for the point (X, Y). 32 fractional bits, but for `dx` and `dy`, which are pixels with 16.
+#[derive(Copy)]
+pub struct:Transform = { int64:xx; int64:yx; int64:xy; int64:yy; int64:dx; int64:dy; };
+pub fixed int64:ONE_Q32 = 4294967296i64;
+pub fixed int64:ONE_Q16 = 65536i64;
+pub fixed Transform:AS_IT_IS = Transform{ xx: 4294967296i64, yx: 0i64, xy: 0i64, yy: 4294967296i64, dx: 0i64, dy: 0i64 };
+pub fixed int64:MOST_FACTOR = 140737488355328i64;   // 32,768 with 32 fractional bits: a gradient may be as long as a surface
+fixed int64:MOST_BACK = 4398046511104i64;           // 1,024, in a matrix that leads back
+
+pub func:only_moves = bool(Transform:m) pure never fails { pass ((m.xx == ONE_Q32) && (m.yy == ONE_Q32) && (m.yx == 0i64) && (m.xy == 0i64)); };
+pub func:moves_whole_pixels = bool(Transform:m) pure never fails { pass ((raw only_moves(m)) && ((m.dx & 65535i64) == 0i64) && ((m.dy & 65535i64) == 0i64)); };
+pub func:same_affine = bool(Transform:a, Transform:b) pure never fails { pass ((a.xx == b.xx) && (a.yx == b.yx) && (a.xy == b.xy) && (a.yy == b.yy) && (a.dx == b.dx) && (a.dy == b.dy)); };
+
+// a b / 2^behind, to the nearest, within what a matrix can have.
+pub func:product = int64(int64:a, int64:b, int64:behind, int64:most) pure never fails {
+    int128:v = (((a => int128) * (b => int128)) + (1i128 << ((behind - 1i64) => int128))) >> (behind => int128);
+    int128:end_of_it = most => int128;
+    if (v > end_of_it) { pass most; }
+    if (v < -end_of_it) { pass -most; }
+    pass (v =>! int64);
+};
+pub fixed int64:MOST_MOVE = 17179869184i64;         // 262,144 pixels with 16 fractional bits
+pub func:good_affine = Transform(Transform:m) pure never fails {
+    pass Transform{ xx: raw between(m.xx, -MOST_FACTOR, MOST_FACTOR), yx: raw between(m.yx, -MOST_FACTOR, MOST_FACTOR), xy: raw between(m.xy, -MOST_FACTOR, MOST_FACTOR),
+                 yy: raw between(m.yy, -MOST_FACTOR, MOST_FACTOR), dx: raw between(m.dx, -MOST_MOVE, MOST_MOVE), dy: raw between(m.dy, -MOST_MOVE, MOST_MOVE) };
+};
+// First `a`, and then `b`. Both have to be good ones.
+pub func:affine_then = Transform(Transform:a, Transform:b) pure never fails {
+    if ((raw only_moves(a)) && (raw only_moves(b))) {
+        pass (raw good_affine(Transform{ xx: ONE_Q32, yx: 0i64, xy: 0i64, yy: ONE_Q32, dx: a.dx + b.dx, dy: a.dy + b.dy }));
+    }
+    pass (raw good_affine(Transform{
+        xx: (raw product(b.xx, a.xx, 32i64, MOST_FACTOR)) + (raw product(b.yx, a.xy, 32i64, MOST_FACTOR)), yx: (raw product(b.xx, a.yx, 32i64, MOST_FACTOR)) + (raw product(b.yx, a.yy, 32i64, MOST_FACTOR)),
+        xy: (raw product(b.xy, a.xx, 32i64, MOST_FACTOR)) + (raw product(b.yy, a.xy, 32i64, MOST_FACTOR)), yy: (raw product(b.xy, a.yx, 32i64, MOST_FACTOR)) + (raw product(b.yy, a.yy, 32i64, MOST_FACTOR)),
+        dx: (raw product(b.xx, a.dx, 32i64, MOST_MOVE)) + (raw product(b.yx, a.dy, 32i64, MOST_MOVE)) + b.dx, dy: (raw product(b.xy, a.dx, 32i64, MOST_MOVE)) + (raw product(b.yy, a.dy, 32i64, MOST_MOVE)) + b.dy }));
+};
+// First to a space with the axes (xx, xy) and (yx, yy) and its origin at (dx, dy), all in units with 16 fractional bits, however large; and then `b`.
+pub func:axes_then = Transform(int64:xx, int64:xy, int64:yx, int64:yy, int64:dx, int64:dy, Transform:b) pure never fails {
+    pass (raw good_affine(Transform{
+        xx: (raw product(b.xx, xx, 16i64, MOST_FACTOR)) + (raw product(b.yx, xy, 16i64, MOST_FACTOR)), yx: (raw product(b.xx, yx, 16i64, MOST_FACTOR)) + (raw product(b.yx, yy, 16i64, MOST_FACTOR)),
+        xy: (raw product(b.xy, xx, 16i64, MOST_FACTOR)) + (raw product(b.yy, xy, 16i64, MOST_FACTOR)), yy: (raw product(b.xy, yx, 16i64, MOST_FACTOR)) + (raw product(b.yy, yy, 16i64, MOST_FACTOR)),
+        dx: (raw product(b.xx, dx, 32i64, MOST_MOVE)) + (raw product(b.yx, dy, 32i64, MOST_MOVE)) + b.dx, dy: (raw product(b.xy, dx, 32i64, MOST_MOVE)) + (raw product(b.yy, dy, 32i64, MOST_MOVE)) + b.dy }));
+};
+// Where a point goes, in 64ths of a pixel, when it is given with `behind` fractional bits.
+pub func:affine_point = PointQ6(Transform:m, int64:x, int64:y, int64:behind) pure never fails {
+    pass PointQ6{ x: raw near_enough((raw product(m.xx, x, behind + 26i64, FARTHEST)) + (raw product(m.yx, y, behind + 26i64, FARTHEST)) + ((m.dx + 512i64) >> 10i64)),
+                  y: raw near_enough((raw product(m.xy, x, behind + 26i64, FARTHEST)) + (raw product(m.yy, y, behind + 26i64, FARTHEST)) + ((m.dy + 512i64) >> 10i64)) };
+};
+// The pixels that a box touches after a matrix.
+pub func:affine_bounds = PixelBox(Transform:m, PixelBox:b) pure never fails {
+    if (raw moves_whole_pixels(m)) { pass (raw moved_box(b, m.dx >> 16i64, m.dy >> 16i64)); }
+    PointQ6:p = raw affine_point(m, b.x0, b.y0, 0i64);
+    PointQ6:q = raw affine_point(m, b.x1, b.y0, 0i64);
+    PointQ6:r = raw affine_point(m, b.x0, b.y1, 0i64);
+    PointQ6:s = raw affine_point(m, b.x1, b.y1, 0i64);
+    pass (raw pixels_around(BoxQ6{ x0: (raw lower_of(raw lower_of(p.x, q.x), raw lower_of(r.x, s.x))) - 1i64, y0: (raw lower_of(raw lower_of(p.y, q.y), raw lower_of(r.y, s.y))) - 1i64,
+                                   x1: (raw higher_of(raw higher_of(p.x, q.x), raw higher_of(r.x, s.x))) + 1i64, y1: (raw higher_of(raw higher_of(p.y, q.y), raw higher_of(r.y, s.y))) + 1i64 }));
+};
+#[derive(Copy)]
+pub struct:AffineResult = { bool:ok; Transform:m; };
+// The way back. Not `ok` for a matrix that makes everything flat, or nearly so.
+pub func:affine_inverse = AffineResult(Transform:m) pure never fails {
+    AffineResult:none = AffineResult{ ok: false, m: AS_IT_IS };
+    if (raw only_moves(m)) { pass AffineResult{ ok: true, m: Transform{ xx: ONE_Q32, yx: 0i64, xy: 0i64, yy: ONE_Q32, dx: -m.dx, dy: -m.dy } }; }
+    int128:det = (((m.xx => int128) * (m.yy => int128)) - ((m.yx => int128) * (m.xy => int128))) >> 32i128;      // 32 fractional bits
+    // Divided by how large it is: a division by what may be on either side of 0 is one by 0 to whoever looks only at the ends
+    bool:mirrored = (det < 0i128);
+    int128:w = is (mirrored) : -det : det;
+    if (w < 65536i128) { pass none; }
+    int128:sign = is (mirrored) : -1i128 : 1i128;
+    int128:xx = (sign * ((m.yy => int128) << 32i128)) / w;
+    int128:yx = -((sign * ((m.yx => int128) << 32i128)) / w);
+    int128:xy = -((sign * ((m.xy => int128) << 32i128)) / w);
+    int128:yy = (sign * ((m.xx => int128) << 32i128)) / w;
+    int128:most = MOST_BACK => int128;
+    if ((xx > most) || (xx < -most) || (yx > most) || (yx < -most) || (xy > most) || (xy < -most) || (yy > most) || (yy < -most)) { pass none; }
+    Transform:b = Transform{ xx: xx =>! int64, yx: yx =>! int64, xy: xy =>! int64, yy: yy =>! int64, dx: 0i64, dy: 0i64 };
+    b.dx = -((raw product(b.xx, m.dx, 32i64, MOST_MOVE)) + (raw product(b.yx, m.dy, 32i64, MOST_MOVE)));
+    b.dy = -((raw product(b.xy, m.dx, 32i64, MOST_MOVE)) + (raw product(b.yy, m.dy, 32i64, MOST_MOVE)));
+    pass AffineResult{ ok: true, m: raw good_affine(b) };
+};
+
+// The sine and cosine of a part of a turn with 32 fractional bits, clockwise as it is seen: y goes down. Both with 32 fractional bits, within 2^-30.
+#[derive(Copy)]
+pub struct:SineCosine = { int64:sine; int64:cosine; };
+func:sine_of_eighth = int64(int64:x) pure never fails {
+    // x in radians with 32 fractional bits, up to pi / 4
+    int64:xx = (raw product(x, x, 32i64, ONE_Q32));
+    int64:t = ONE_Q32 - (xx / 110i64);
+    t = ONE_Q32 - ((raw product(xx, t, 32i64, ONE_Q32)) / 72i64);
+    t = ONE_Q32 - ((raw product(xx, t, 32i64, ONE_Q32)) / 42i64);
+    t = ONE_Q32 - ((raw product(xx, t, 32i64, ONE_Q32)) / 20i64);
+    t = ONE_Q32 - ((raw product(xx, t, 32i64, ONE_Q32)) / 6i64);
+    pass (raw product(x, t, 32i64, ONE_Q32));
+};
+func:cosine_of_eighth = int64(int64:x) pure never fails {
+    int64:xx = (raw product(x, x, 32i64, ONE_Q32));
+    int64:t = ONE_Q32 - (xx / 90i64);
+    t = ONE_Q32 - ((raw product(xx, t, 32i64, ONE_Q32)) / 56i64);
+    t = ONE_Q32 - ((raw product(xx, t, 32i64, ONE_Q32)) / 30i64);
+    t = ONE_Q32 - ((raw product(xx, t, 32i64, ONE_Q32)) / 12i64);
+    pass ONE_Q32 - ((raw product(xx, t, 32i64, ONE_Q32)) / 2i64);
+};
+pub func:sine_cosine = SineCosine(int64:turn) pure never fails {
+    int64:t = turn & 4294967295i64;
+    int64:quarter = t >> 30i64;
+    int64:rest = t & 1073741823i64;                 // of a quarter
+    bool:second = (rest > 536870912i64);            // from the other end, so that the series has to go only to an eighth
+    int64:x = raw product(is (second) : 1073741824i64 - rest : rest, 26986075409i64, 32i64, ONE_Q32 * 2i64);      // 2 pi with 32 fractional bits
+    int64:s = is (second) : raw cosine_of_eighth(x) : raw sine_of_eighth(x);
+    int64:c = is (second) : raw sine_of_eighth(x) : raw cosine_of_eighth(x);
+    pick (quarter) {
+        (0i64) { pass SineCosine{ sine: s, cosine: c }; },
+        (1i64) { pass SineCosine{ sine: c, cosine: -s }; },
+        (2i64) { pass SineCosine{ sine: -s, cosine: -c }; },
+        (*) { pass SineCosine{ sine: -c, cosine: s }; }
+    }
+};
+// A turn around a point in 64ths of a pixel.
+pub func:turned_around = Transform(int64:turn, PointQ6:middle) pure never fails {
+    SineCosine:a = raw sine_cosine(turn);
+    Transform:to = Transform{ xx: ONE_Q32, yx: 0i64, xy: 0i64, yy: ONE_Q32, dx: -(middle.x << 10i64), dy: -(middle.y << 10i64) };
+    pass (raw affine_then(to, Transform{ xx: a.cosine, yx: -a.sine, xy: a.sine, yy: a.cosine, dx: middle.x << 10i64, dy: middle.y << 10i64 }));
+};

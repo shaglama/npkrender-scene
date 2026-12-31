@@ -1,0 +1,63 @@
+mod:frame_stats;
+
+// How long frames take, and what follows from that: when they are too slow, nothing is blurred for a while.
+use "../contracts/renderer_types.npk".{RendererKind};
+
+// Of the last frame: nanoseconds, and how much there was.
+#[derive(Copy)]
+pub struct:FrameStats = {
+    RendererKind:drawn_by;
+    int64:look_ns;              // finding out where everything is, and what has changed
+    int64:supply_ns;            // making what it takes from pages: glyphs, outlines, pictures
+    int64:draw_ns;              // sorting it into commands and drawing them; of the GPU until it has been told
+    int64:lower_ns;             // of that, for the GPU, making its description
+    int64:commands;             // of the scene
+    int64:made;                 // glyphs and outlines that were drawn for it
+    int64:damage;               // pixels
+    int64:batches;              // draw calls on the GPU
+};
+pub fixed FrameStats:NO_FRAME = FrameStats{ drawn_by: RendererKind.Processor, look_ns: 0i64, supply_ns: 0i64, draw_ns: 0i64, lower_ns: 0i64, commands: 0i64, made: 0i64, damage: 0i64, batches: 0i64 };
+
+pub fixed int64:KEPT_TIMES = 128i64;
+pub struct:FrameTimes = {
+    int64[128]:ns; int64:next; int64:count;
+    int64:slow;                 // how many of the last 16 were slower than they may be
+    uint64:which;               // these as bits
+    int64:rest;                 // frames until blurs are tried again
+};
+pub func:frame_times = FrameTimes() never fails { pass FrameTimes{ ns: [], next: 0i64, count: 0i64, slow: 0i64, which: 0u64, rest: 0i64 }; };
+
+fixed int64:TOO_MANY = 8i64;            // slow frames of 16
+fixed int64:REST = 600i64;              // ten seconds or so
+
+// Notes how long one took. `most_ns` is what it may take, or 0 for no such rule. Afterwards no_blur says whether blurs have to wait.
+pub func:note_frame = NIL(FrameTimes->:t, int64:ns, int64:most_ns) never fails {
+    t.ns[t.next] = ns;
+    t.next = (t.next + 1i64) % KEPT_TIMES;
+    if (t.count < KEPT_TIMES) { t.count = t.count + 1i64; }
+    bool:slow = ((most_ns > 0i64) && (ns > most_ns));
+    if ((t.which & 32768u64) != 0u64) { t.slow = t.slow - 1i64; }
+    t.which = ((t.which << 1u64) | (is (slow) : 1u64 : 0u64)) & 65535u64;
+    if (slow) { t.slow = t.slow + 1i64; }
+    if (t.rest > 0i64) { t.rest = t.rest - 1i64; pass NIL; }
+    if (t.slow >= TOO_MANY) { t.rest = REST; t.which = 0u64; t.slow = 0i64; }
+    pass NIL;
+};
+pub func:no_blur = bool(FrameTimes->:t) never fails { pass (t.rest > 0i64); };
+
+// The time that `part` hundredths of the kept frames don't exceed: 50 for the middle one, 99 for nearly the slowest. 0 when there was none.
+pub func:time_at = int64(FrameTimes->:t, int64:part) never fails {
+    if (t.count == 0i64) { pass 0i64; }
+    int64[128]:s = t.ns;
+    int64:i = 1i64;
+    while (i < t.count) decreases (t.count - i) {
+        int64:v = s[i];
+        int64:k = i;
+        while (k > 0i64) decreases k { if (s[k - 1i64] <= v) { break; } s[k] = s[k - 1i64]; k = k - 1i64; }
+        s[k] = v;
+        i = i + 1i64;
+    }
+    int64:at = ((part * t.count) + 99i64) / 100i64;
+    at = is (at < 1i64) : 1i64 : (is (at > t.count) : t.count : at);
+    pass s[at - 1i64];
+};

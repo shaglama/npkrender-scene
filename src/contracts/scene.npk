@@ -1,0 +1,207 @@
+mod:scene;
+
+// A picture as plain data: commands from the back to the front, and the lists that they point into. Nothing in it is an address, and nothing says who will draw it. scene_builder.npk fills it; the caller
+// keeps it, and draws it again for as long as only its slots move.
+use "./geometry.npk".*;
+
+// --- What a scene names that lies elsewhere. Fonts are npktext-shape's FontId
+
+#[derive(Copy)]
+pub struct:PictureId = { int64:id; };           // pixels that the renderer keeps (pictures.npk)
+#[derive(Copy)]
+pub struct:StreamId = { int64:id; };            // pictures that come from somewhere else, one after the other: a video, a canvas
+#[derive(Copy)]
+pub struct:ShaderId = { int64:id; };            // the shader of a widget
+pub fixed PictureId:NO_PICTURE = PictureId{ id: 0i64 };
+
+// --- Outlines: a row of numbers, with coordinates in any unit
+
+pub fixed int32:OUT_MOVE = 0i32;                // x, y. An outline that is open is closed first
+pub fixed int32:OUT_LINE = 1i32;                // x, y
+pub fixed int32:OUT_QUAD = 2i32;                // the point that it bends to, and x, y
+pub fixed int32:OUT_CUBIC = 3i32;               // two such points, and x, y
+pub fixed int32:OUT_CLOSE = 4i32;
+
+// --- Paint
+
+#[derive(Copy)]
+pub enum:PaintKind = { Linear; Radial; Conic; };
+#[derive(Copy)]
+pub enum:PaintExtend = { Pad; Repeat; Reflect; };
+
+#[derive(Copy)]
+pub struct:SceneStop = { int64:offset; uint32:color; };     // 0 to 65536, and 0xAARRGGBB that isn't multiplied by alpha
+
+// Where a pixel is in a gradient. (xx X + yx Y + dx, xy X + yy Y + dy) is the point of the gradient's own space for the pixel point (X, Y), all with 32 fractional bits; X and Y are pixels.
+// Linear: t is its x. Radial: circles go from (focal_x, 0) with the radius focal_r at t = 0 to the unit circle at t = 1. Conic: t is its angle, clockwise from the right, as a part of a turn.
+#[derive(Copy)]
+pub struct:SceneGradient = {
+    PaintKind:kind;
+    PaintExtend:extend;
+    bool:linear_light;          // between two stops, light is mixed and not its numbers
+    int64:from; int64:count;    // stops
+    int64:xx; int64:yx; int64:dx;
+    int64:xy; int64:yy; int64:dy;
+    int64:focal_x; int64:focal_r;   // 16 fractional bits
+    uint64:key;                 // of the colours alone
+};
+
+// A colour as 0xAARRGGBB, not multiplied by alpha, or a gradient of the scene.
+#[derive(Copy)]
+pub struct:Paint = { int64:gradient; uint32:color; };
+pub func:plain = Paint(uint32:color) pure never fails { pass Paint{ gradient: -1i64, color: color }; };
+
+// As in CSS Compositing 1, and Plus, which adds
+#[derive(Copy)]
+pub enum:Blend = { Over; Multiply; Screen; Overlay; Darken; Lighten; ColorDodge; ColorBurn; HardLight; SoftLight; Difference; Exclusion; Hue; Saturation; Color; Luminosity; Plus; };
+
+// --- Slots: what moves without the scene being made again
+
+#[derive(Copy)]
+pub enum:SlotKind = {
+    Still;              // `matrix`
+    Spin;               // a turn around `middle` in each period, clockwise
+    Slide;              // from where it is by (amount_x, amount_y) and back again, softly
+    March;              // from where it is by the same, and then again from the start
+    Pulse;              // opacity from `high` to `low` and back again, softly
+    Blink;              // `high` for the first half of each period, and then `low`
+    Host;               // what the caller has said last: set_host_slot of the renderer, by the number `host`
+};
+
+#[derive(Copy)]
+pub struct:SceneSlot = {
+    SlotKind:kind;
+    int64:parent;               // a slot before this one: it moves this one, too. 0 for none
+    Transform:matrix;
+    PointQ6:middle;
+    int64:period_ns; int64:phase_ns;
+    int64:amount_x; int64:amount_y;     // 64ths of a pixel
+    int64:low; int64:high;      // 0 to 255
+    int64:host;
+    bool:turns;                 // of Host: it may do more than move
+};
+pub fixed SceneSlot:STAY = SceneSlot{ kind: SlotKind.Still, parent: 0i64, matrix: AS_IT_IS, middle: PointQ6{ x: 0i64, y: 0i64 }, period_ns: 1000000000i64, phase_ns: 0i64, amount_x: 0i64, amount_y: 0i64,
+                                      low: 0i64, high: 255i64, host: 0i64, turns: false };
+
+// Where a slot is at some moment.
+#[derive(Copy)]
+pub struct:SlotNow = { Transform:m; int64:opacity; };
+pub fixed SlotNow:SLOT_RESTS = SlotNow{ m: AS_IT_IS, opacity: 255i64 };
+
+// --- Clips
+
+// Nothing is seen outside of `box`, nor outside of the clip before it. When it is `round`, what is seen is cut by `edge` with its corners, too, which may lie between pixels. Of all that are around each
+// other at most one is.
+#[derive(Copy)]
+pub struct:SceneClip = { int64:parent; int64:slot; PixelBox:box; bool:round; BoxQ6:edge; Corners:radii; };
+
+// --- Commands
+
+#[derive(Copy)]
+pub enum:SceneKind = {
+    Quad;               // `box` with corners, filled with a paint, and a border inside of it
+    Shadow;             // the shadow of one
+    Glyphs;             // `count` glyphs from `from` on
+    Shape;              // `count` words of an outline
+    Picture;
+    Stream;             // the picture that a stream has now
+    Widget;             // drawn by a shader of the caller's
+    Layer;              // what comes up to its Pop is drawn alone first, and then put onto the rest
+    Mask;               // inside of a layer: what comes up to its Pop says how much is left of what the layer has already
+    Pop;
+};
+
+#[derive(Copy)]
+pub struct:SceneCmd = {
+    SceneKind:kind;
+    int64:node;                 // a number of the caller's, which nobody else looks at
+    int64:slot;
+    int64:clip;
+    PixelBox:bounds;            // the pixels that it may change, before its slot moves it
+    BoxQ6:box;
+    Corners:radii;
+    Edges:border;
+    uint32:color;               // multiplied by alpha, but not that of glyphs
+    uint32:border_color;
+    int64:gradient;             // or -1
+    int64:dx; int64:dy; int64:spread;
+    int64:sigma;                // of a shadow, or of the blur of what is behind a layer
+    bool:inset;
+    int64:from; int64:count;
+    Transform:matrix;              // from the units of an outline to pixels
+    bool:even_odd;
+    uint64:outline;             // a key of its words
+    int64:font; int64:size;     // the size in 64ths of a pixel
+    bool:stripes;               // coverage for each of the three stripes of a pixel
+    bool:bold; bool:slanted;    // made up, for a font that has no such face
+    int64:thing;                // the picture, stream or shader
+    int64:source_x0; int64:source_y0; int64:source_x1; int64:source_y1;     // the part of the picture, in its pixels with 16 fractional bits. Of a stream 65536 is all of it
+    bool:smooth;                // between its pixels, too
+    bool:tinted;                // only the alpha of the picture counts, and `color` is what is seen
+    int64:opacity;              // 0 to 255, of a picture or a layer
+    Blend:blend;
+    bool:luminance;             // of a mask
+    int64:time_us;              // for a shader
+    int64:fallback;             // the picture that stands in for it
+    uint64:key;                 // of all that decides what is seen, but for its slot and its clip
+};
+
+pub fixed SceneCmd:EMPTY_CMD = SceneCmd{
+    kind: SceneKind.Pop, node: 0i64, slot: 0i64, clip: 0i64, bounds: NOWHERE, box: BoxQ6{ x0: 0i64, y0: 0i64, x1: 0i64, y1: 0i64 }, radii: SQUARE, border: NO_EDGES, color: 0u32, border_color: 0u32,
+    gradient: -1i64, dx: 0i64, dy: 0i64, spread: 0i64, sigma: 0i64, inset: false, from: 0i64, count: 0i64, matrix: AS_IT_IS, even_odd: false, outline: 0u64, font: 0i64, size: 0i64, stripes: false, bold: false,
+    slanted: false, thing: 0i64, source_x0: 0i64, source_y0: 0i64, source_x1: 0i64, source_y1: 0i64, smooth: false, tinted: false, opacity: 255i64, blend: Blend.Over, luminance: false, time_us: 0i64,
+    fallback: 0i64, key: 0u64 };
+
+// A glyph, and where its origin is.
+#[derive(Copy)]
+pub struct:SceneGlyph = { uint32:glyph; int32:x; int32:y; };
+
+#[derive(Copy)]
+pub enum:SceneFault = {
+    None;
+    NotOpen;            // something was closed that wasn't open, or in another order
+    NotClosed;
+    TooDeep;            // more than MOST_OPEN things inside of each other
+    TooMuch;            // more commands, glyphs or numbers than a scene may have
+    BadNumber;          // a slot, gradient or clip that isn't there
+};
+
+pub fixed int64:MOST_OPEN = 64i64;
+pub fixed int64:MOST_CMDS = 262144i64;
+pub fixed int64:MOST_GLYPHS = 1048576i64;
+pub fixed int64:MOST_WORDS = 16777216i64;
+pub fixed int64:MOST_SLOTS = 1024i64;           // as many as npkrender-gpu takes
+
+#[derive(Copy)]
+pub enum:OpenKind = { Clip; ShapeClip; Layer; Mask; Slot; };
+// What was so before it was opened, and what closing it needs.
+#[derive(Copy)]
+pub struct:OpenThing = {
+    OpenKind:kind;
+    int64:cmd;
+    int64:clip;
+    int64:slot;
+    bool:inside;                // clips with outlines that are around a layer or mask are inside of it: see step_out
+};
+
+pub struct:Scene = {
+    int64:width; int64:height;          // pixels
+    int64:scale_120;
+    uint32:paper;                       // what is under everything, multiplied by alpha
+    int64:version;                      // another number whenever it is made anew
+    List<SceneCmd>:cmds;
+    List<SceneClip>:clips;              // the first one is everything
+    List<SceneSlot>:slots;              // the first one stays
+    List<SceneGradient>:gradients;
+    List<SceneStop>:stops;
+    List<SceneGlyph>:glyphs;
+    List<int32>:outlines;
+    List<uint8>:params;                 // of shaders
+    // While it is made
+    SceneFault:fault;
+    List<OpenThing>:open;
+    List<SceneCmd>:stepped;             // the clips that a layer has stepped out of
+    int64:layers;                       // how many of these are layers
+    int64:clip; int64:slot; int64:node;
+    PointQ6:origin;                     // logical
+};

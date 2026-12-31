@@ -1,0 +1,230 @@
+mod:atlas;
+
+// Pages of pixels that many small things share: coverage of glyphs and outlines, colour glyphs, small pictures and the colours of gradients. They are kept here, so that a renderer that has just been
+// started, or that takes over from one that is lost, can be given all of them again.
+//
+// Who has asked for a place keeps its AtlasSpot. When room is needed, a page that neither this frame nor the one before has drawn from is emptied as a whole, and all spots on it are void then. If there
+// is none, one that this frame doesn't need has to do; and if there is none of these either, the frame gets more memory than it should have, up to twice as much, which goes again afterwards.
+use "../contracts/geometry.npk".*;
+use "./scaling.npk".{turn_part};
+use "../../../npkimg/src/ops/atlas_packer.npk".{AtlasPacker, AtlasSlot, AtlasMode, atlas_new, atlas_insert, atlas_reset};
+
+#[derive(Copy)]
+pub enum:AtlasFormat = {
+    Cover;              // a byte for each pixel
+    Stripes;            // coverage for the three stripes of a pixel, as 0x00RRGGBB
+    Colour;             // 0xAARRGGBB, multiplied by alpha
+};
+pub func:format_size = int64(AtlasFormat:f) pure never fails { pass (is (f == AtlasFormat.Cover) : 1i64 : 4i64); };
+
+// `turn` is another number for whatever takes the same place later.
+#[derive(Copy)]
+pub struct:AtlasSpot = { int64:page; int64:turn; int64:x; int64:y; int64:w; int64:h; };
+pub fixed AtlasSpot:NO_SPOT = AtlasSpot{ page: -1i64, turn: 0i64, x: 0i64, y: 0i64, w: 0i64, h: 0i64 };
+
+pub fixed int64:TAKERS = 2i64;                  // the renderers that have copies: npkrender-fb is number 0, and npkrender-gpu number 1
+
+pub struct:AtlasPage = {
+    AtlasFormat:format;
+    int64:width; int64:height;
+    buffer:bytes;               // empty when there is no page here just now
+    AtlasPacker:packer;
+    bool:alone;                 // one large thing has all of it
+    int64:turn;
+    int64:make;                 // another number whenever it is a page of another size
+    int64:used;                 // the frame that has drawn from it last
+    PixelBox[2]:late;           // what has changed since a renderer was given its pixels
+};
+
+pub struct:Atlas = {
+    List<AtlasPage>:pages;
+    int64:frame;
+    int64:side;
+    int64:most_bytes; int64:bytes;
+    int64:emptied; int64:refused;       // how often a page was emptied, and how often there was no room at all
+};
+pub fixed int64:LARGEST_SHARED = 256i64;        // what is larger in any direction gets a page of its own
+
+pub func:new_atlas = Atlas(int64:side, int64:most_bytes) never fails {
+    pass Atlas{ pages: raw list_init::<AtlasPage>(8i64), frame: 1i64, side: raw between(side, 512i64, 4096i64), most_bytes: most_bytes, bytes: 0i64, emptied: 0i64, refused: 0i64 };
+};
+// What was drawn in the frame before the last one may go from now on.
+pub func:next_atlas_frame = NIL(Atlas->:a) never fails {
+    a.frame = a.frame + 1i64;
+    int64:i = a.pages.count;
+    while ((i > 0i64) && (a.bytes > a.most_bytes)) decreases i { i = i - 1i64; if ((a.pages[i].bytes.len > 0i64) && (raw page_is_free(a, i))) { drop remove_page(a, i); } }
+    pass NIL;
+};
+
+func:page_is_free = bool(Atlas->:a, int64:i) never fails { pass (a.pages[i].used + 1i64 < a.frame); };
+
+func:new_page = AtlasPage(AtlasFormat:f, int64:w, int64:h, bool:alone, int64:turn, int64:make, int64:frame) never fails {
+    pass AtlasPage{ format: f, width: w, height: h, bytes: buffer_new(w * (h * (raw format_size(f)))), packer: raw atlas_new(is (alone) : 1i32 : w =>! int32, is (alone) : 1i32 : h =>! int32, AtlasMode.Shelf, 0i32),
+                    alone: alone, turn: turn, make: make, used: frame, late: [NOWHERE, NOWHERE] };
+};
+
+// Puts a page of this size somewhere. -1 when there is no memory left for it.
+func:add_page = int64(Atlas->:a, AtlasFormat:f, int64:w, int64:h, bool:alone) never fails {
+    int64:size = w * (h * (raw format_size(f)));
+    int64:i = 0i64;
+    while ((i < a.pages.count) && (a.bytes + size > a.most_bytes)) decreases (a.pages.count - i) {
+        if ((a.pages[i].bytes.len > 0i64) && (raw page_is_free(a, i))) { drop remove_page(a, i); }
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while ((i < a.pages.count) && (a.bytes + size > a.most_bytes)) decreases (a.pages.count - i) {
+        if ((a.pages[i].bytes.len > 0i64) && (a.pages[i].used < a.frame)) { drop remove_page(a, i); }
+        i = i + 1i64;
+    }
+    if (a.bytes + size > 2i64 * a.most_bytes) { a.refused = a.refused + 1i64; pass -1i64; }
+    a.bytes = a.bytes + size;
+    i = 0i64;
+    while (i < a.pages.count) decreases (a.pages.count - i) {
+        if (a.pages[i].bytes.len == 0i64) { a.pages[i] = raw new_page(f, w, h, alone, a.pages[i].turn + 1i64, a.pages[i].make + 1i64, a.frame); pass i; }
+        i = i + 1i64;
+    }
+    drop list_push(@a.pages, raw new_page(f, w, h, alone, 1i64, 1i64, a.frame));
+    pass a.pages.count - 1i64;
+};
+func:remove_page = NIL(Atlas->:a, int64:i) never fails {
+    a.bytes = a.bytes - a.pages[i].bytes.len;
+    a.pages[i].bytes = buffer_new(0i64);
+    a.pages[i].turn = a.pages[i].turn + 1i64;
+    a.pages[i].late[0i64] = NOWHERE;
+    a.pages[i].late[1i64] = NOWHERE;
+    pass NIL;
+};
+
+func:insert_into = AtlasSpot(Atlas->:a, int64:i, int64:w, int64:h) never fails {
+    AtlasSlot:s = raw atlas_insert(@a.pages[i].packer, w =>! int32, h =>! int32);
+    if (!s.ok) { pass NO_SPOT; }
+    a.pages[i].used = a.frame;
+    pass AtlasSpot{ page: i, turn: a.pages[i].turn, x: s.x => int64, y: s.y => int64, w: w, h: h };
+};
+
+// A place for w x h pixels. `page` is -1 when there is none. What was there before is still there: all of it has to be written.
+pub func:atlas_place = AtlasSpot(Atlas->:a, AtlasFormat:f, int64:w, int64:h) never fails {
+    if ((w < 1i64) || (h < 1i64) || (w > 16384i64) || (h > 16384i64)) { pass NO_SPOT; }
+    // A row of colours of a gradient is long, but doesn't need a page of its own
+    if ((h > LARGEST_SHARED) || ((w > LARGEST_SHARED) && (h > 1i64)) || (w > a.side)) {
+        int64:p = raw add_page(a, f, w, h, true);
+        if (p < 0i64) { pass NO_SPOT; }
+        pass AtlasSpot{ page: p, turn: a.pages[p].turn, x: 0i64, y: 0i64, w: w, h: h };
+    }
+    int64:oldest = -1i64;
+    bool:full = (a.bytes + (a.side * (a.side * (raw format_size(f)))) > a.most_bytes);         // there is no room for another page
+    int64:i = 0i64;
+    while (i < a.pages.count) decreases (a.pages.count - i) {
+        if ((a.pages[i].format == f) && (!a.pages[i].alone) && (a.pages[i].bytes.len > 0i64)) {
+            AtlasSpot:s = raw insert_into(a, i, w, h);
+            if (s.page >= 0i64) { pass s; }
+            if ((raw page_is_free(a, i)) || (full && (a.pages[i].used < a.frame))) { if (oldest < 0i64) { oldest = i; } else if (a.pages[i].used < a.pages[oldest].used) { oldest = i; } }
+        }
+        i = i + 1i64;
+    }
+    if (oldest >= 0i64) {
+        drop atlas_reset(@a.pages[oldest].packer);
+        a.pages[oldest].turn = a.pages[oldest].turn + 1i64;
+        a.emptied = a.emptied + 1i64;
+        pass (raw insert_into(a, oldest, w, h));
+    }
+    int64:p = raw add_page(a, f, a.side, a.side, false);
+    if (p < 0i64) { pass NO_SPOT; }
+    pass (raw insert_into(a, p, w, h));
+};
+
+// A page that nothing else will be on: for a picture that is sampled between its pixels, at the edges of which there must be no other one.
+pub func:atlas_place_alone = AtlasSpot(Atlas->:a, AtlasFormat:f, int64:w, int64:h) never fails {
+    if ((w < 1i64) || (h < 1i64) || (w > 16384i64) || (h > 16384i64)) { pass NO_SPOT; }
+    int64:p = raw add_page(a, f, w, h, true);
+    if (p < 0i64) { pass NO_SPOT; }
+    pass AtlasSpot{ page: p, turn: a.pages[p].turn, x: 0i64, y: 0i64, w: w, h: h };
+};
+
+// Whether a spot is still what it was. If so, it stays for this frame and the next.
+pub func:atlas_has = bool(Atlas->:a, AtlasSpot:s) never fails {
+    if ((s.page < 0i64) || (s.page >= a.pages.count)) { pass false; }
+    if (a.pages[s.page].turn != s.turn) { pass false; }
+    a.pages[s.page].used = a.frame;
+    pass true;
+};
+// The spot isn't needed any more. That gives back only pages that it has alone.
+pub func:atlas_drop = NIL(Atlas->:a, AtlasSpot:s) never fails {
+    if ((s.page < 0i64) || (s.page >= a.pages.count)) { pass NIL; }
+    if ((a.pages[s.page].turn == s.turn) && a.pages[s.page].alone) { drop remove_page(a, s.page); }
+    pass NIL;
+};
+
+func:is_late = NIL(Atlas->:a, AtlasSpot:s) never fails {
+    PixelBox:b = PixelBox{ x0: s.x, y0: s.y, x1: s.x + s.w, y1: s.y + s.h };
+    a.pages[s.page].late[0i64] = raw joined_box(a.pages[s.page].late[0i64], b);
+    a.pages[s.page].late[1i64] = raw joined_box(a.pages[s.page].late[1i64], b);
+    pass NIL;
+};
+
+// Writes all of a spot from rows of bytes. False when these are too few.
+pub func:atlas_write = bool(Atlas->:a, AtlasSpot:s, fixed uint8[]:from, int64:stride) never fails {
+    if (!(raw atlas_has(a, s))) { pass false; }
+    int64:size = raw format_size(a.pages[s.page].format);
+    int64:row = s.w * size;
+    if ((stride < row) || (from.len < ((s.h - 1i64) * stride) + row)) { pass false; }
+    int64:pitch = a.pages[s.page].width * size;
+    int64:at = (s.y * pitch) + (s.x * size);
+    int64:y = 0i64;
+    while (y < s.h) decreases (s.h - y) {
+        uint8[]:to = a.pages[s.page].bytes[(at + (y * pitch))...(at + (y * pitch) + row)];
+        fixed uint8[]:line = from[(y * stride)...((y * stride) + row)];
+        discard(mmov(to.ptr =>! wild uint8->, line.ptr, line.len));
+        y = y + 1i64;
+    }
+    drop is_late(a, s);
+    pass true;
+};
+// The same from words, 0xAARRGGBB, for a page that has four bytes for each pixel.
+pub func:atlas_write_words = bool(Atlas->:a, AtlasSpot:s, fixed uint32[]:from, int64:stride) never fails {
+    if (!(raw atlas_has(a, s))) { pass false; }
+    if ((a.pages[s.page].format == AtlasFormat.Cover) || (stride < s.w) || (from.len < ((s.h - 1i64) * stride) + s.w)) { pass false; }
+    int64:pitch = a.pages[s.page].width * 4i64;
+    int64:y = 0i64;
+    while (y < s.h) decreases (s.h - y) {
+        int64:at = ((s.y + y) * pitch) + (4i64 * s.x);
+        uint8[]:to = a.pages[s.page].bytes[at...(at + (4i64 * s.w))];
+        fixed uint32[]:line = from[(y * stride)...((y * stride) + s.w)];
+        int64:x = 0i64;
+        while (x < s.w) decreases (s.w - x) {
+            uint32:v = line[x];
+            to[4i64 * x] = (v & 255u32) =>! uint8;
+            to[(4i64 * x) + 1i64] = ((v >> 8u32) & 255u32) =>! uint8;
+            to[(4i64 * x) + 2i64] = ((v >> 16u32) & 255u32) =>! uint8;
+            to[(4i64 * x) + 3i64] = (v >> 24u32) =>! uint8;
+            x = x + 1i64;
+        }
+        y = y + 1i64;
+    }
+    drop is_late(a, s);
+    pass true;
+};
+
+// What is on a spot after a matrix, see turn_part: `back` brings the pixels of `part` to those of the spot.
+pub func:turn_spot = bool(Atlas->:a, AtlasSpot:s, Transform:back, bool:smooth, bool:held, PixelBox:part, uint8[]:out) never fails {
+    if (!(raw atlas_has(a, s))) { pass false; }
+    AtlasPage->:p = @a.pages[s.page];
+    Transform:m = back;
+    m.dx = m.dx + (s.x << 16i64);
+    m.dy = m.dy + (s.y << 16i64);
+    pass (raw turn_part(p.bytes[0i64...p.bytes.len], p.width, p.height, raw format_size(p.format), PixelBox{ x0: s.x, y0: s.y, x1: s.x + s.w, y1: s.y + s.h }, m, smooth, held, part, out));
+};
+
+// --- For renderers
+
+// What a renderer has to be given of a page before it draws this frame. Nothing for one that the frame doesn't need.
+pub func:atlas_owes = PixelBox(Atlas->:a, int64:page, int64:taker) never fails {
+    if (a.pages[page].used != a.frame) { pass NOWHERE; }
+    pass a.pages[page].late[taker];
+};
+pub func:atlas_paid = NIL(Atlas->:a, int64:page, int64:taker) never fails { a.pages[page].late[taker] = NOWHERE; pass NIL; };
+// The renderer has nothing of what it was given: everything that is on the page counts as new.
+pub func:atlas_owes_all = NIL(Atlas->:a, int64:page, int64:taker) never fails {
+    a.pages[page].late[taker] = PixelBox{ x0: 0i64, y0: 0i64, x1: a.pages[page].width, y1: a.pages[page].height };
+    pass NIL;
+};

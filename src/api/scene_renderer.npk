@@ -1,0 +1,395 @@
+mod:scene_renderer;
+
+// Draws scenes: on the processor or on the GPU, for any number of windows, menus and screens, all of which use the same fonts and pictures.
+//
+// The processor draws from the first frame on. The GPU is begun meanwhile, a step at a time, by work_ahead; when it is ready, it takes over with the next frame. When it is lost, which can happen at any
+// moment, the processor draws that same frame, and the GPU is begun again some time later. Three losses in ten minutes are enough: then the processor stays.
+use "../contracts/geometry.npk".*;
+use "../contracts/renderer_types.npk".*;
+use "../contracts/scene.npk".*;
+use "../adapters/fb_backend.npk".*;
+use "../adapters/gpu_backend.npk" as g;
+use "../adapters/gpu_backend.npk".{GpuBackend, GpuPlace, gpu_backend, gpu_start, gpu_step, gpu_stop, gpu_attach, gpu_detach, gpu_has, gpu_is_gone, gpu_forget, gpu_draw, gpu_read, gpu_read_back, gpu_compile_next, gpu_blurs, gpu_shown, gpu_released, gpu_image, gpu_seed};
+use "../../../npkrender-gpu/src/api/gpu_renderer.npk".{GpuInitDesc, gpu_init_desc};
+// No call here fails with one of these, but the compiler wants every program's failsafe to name what it finds below
+pub use "../../../npkrender-gpu/src/api/gpu_renderer.npk".{EGpuUnsupported, EGpuLost, EGpuRefused, EGpuOutOfMemory, EVkUnsupported, EVkDeviceLost, EVkOutOfMemory, EVkFailed, EVkContextLost, EVkBadUse,
+    EVkBadPipeline, EDriverSpawn, EDriverFault, EDriverDeadline, EDriverProtocol, EDriverError, EBridgePoisoned, ERingFull, EShmCreate, EShmSeal, EShmMap};
+use "../assets/assets.npk".*;
+use "../assets/pictures.npk".{FileKind, PictureFile, picture_file};
+use "./frame_stats.npk".*;
+use "../../../npkrender-gpu/src/api/gpu_renderer.npk".{GpuDmaBufImage};
+use "../../../npkrender-fb/src/api/npkrender_fb_api.npk".{FbQuality};
+use "../assets/supplies.npk".*;
+use "../scene/frame_view.npk".*;
+use "../scene/scene_changes.npk".*;
+
+struct:Surface = {
+    int64:id;                       // of the one that is here, and of the one that was with a minus
+    SurfaceDesc:desc;
+    List<SlotNow>:hosts;            // what the caller has said of its slots
+    Past:past;                      // of the last picture that was drawn
+    RendererKind:by;                // and who has drawn it
+    bool:only_here;                 // the GPU has no room for it, or can't show anything there
+};
+
+#[derive(Copy)]
+pub enum:GpuState = {
+    Off;                            // nobody asked for it, or there is none, or it was lost too often
+    Waiting;                        // work_ahead begins it, from `retry_ns` on
+    Starting;                       // work_ahead goes on with that
+    Ready;                          // it draws
+};
+// What a host knows of the GPU. `driver_path`: the program npkvk_drv of npkvulkan. Without one the processor draws.
+pub struct:GpuSetup = {
+    string:driver_path;
+    string:cache_dir;               // for what the device has compiled: the next start is faster by seconds
+    string:env;                     // lines NAME=value for that program, or "" for those of this one that matter to it
+    int64:display_dev;              // the number of the device that shows the pictures, or 0
+    int64:x_visual;                 // of the windows of an X server, or 0
+};
+pub func:gpu_setup = GpuSetup(string:driver_path) never fails { pass GpuSetup{ driver_path: string_concat(driver_path, ""), cache_dir: "", env: "", display_dev: 0i64, x_visual: 0i64 }; };
+
+pub struct:SceneRenderer = {
+    Assets:assets;
+    RendererPolicy:policy;
+    FbBackend:processor;
+    GpuBackend:gpu;
+    GpuSetup:setup;
+    GpuState:state;
+    int64:losses; int64:lost_ns;    // how often it was lost not long ago, and when last
+    int64:retry_ns;
+    int64:seed;                     // for the next device, so that nothing it is asked for means something of the one before
+    buffer:back;                    // a picture that was read back from the GPU
+    int64:fallbacks;                // frames that the processor drew because the GPU could not
+    List<Surface>:surfaces;         // the first one is nobody's
+    // For the frame that is being drawn
+    FrameView:view;
+    Supplies:supplies;
+    Changes:changes;
+    List<PixelBox>:damage;          // what is different in the last picture from the one before: up to 16 boxes
+    FrameStats:stats;               // of the last frame
+    FrameTimes:times;
+    int64:most_ns;                  // what a frame may take before blurs are left out, or 0
+    bool:plain;                     // they are just now
+};
+
+func:no_surface = Surface(int64:id) never fails { pass Surface{ id: id, desc: raw surface_desc(SurfaceKind.Memory, 0i64, 0i64), hosts: raw list_init::<SlotNow>(1i64), past: raw no_past(), by: RendererKind.Processor, only_here: false }; };
+
+pub func:scene_renderer = SceneRenderer(RendererPolicy:policy, AssetLimits:limits) never fails {
+    SceneRenderer:r = SceneRenderer{ assets: raw new_assets(limits), policy: policy, processor: raw fb_backend(), gpu: raw gpu_backend(), setup: raw gpu_setup(""), state: GpuState.Off, losses: 0i64, lost_ns: 0i64,
+                                     retry_ns: 0i64, seed: 0i64, back: buffer_new(0i64), fallbacks: 0i64, surfaces: raw list_init::<Surface>(4i64), view: raw frame_view(), supplies: raw no_supplies(), changes: raw changes(), damage: raw list_init::<PixelBox>(16i64), stats: NO_FRAME, times: raw frame_times(), most_ns: 0i64, plain: false };
+    drop list_push(@r.surfaces, raw no_surface(0i64));
+    pass r;
+};
+
+// --- The GPU
+
+// Says which GPU there may be. Nothing has begun when this returns: work_ahead does that.
+pub func:use_gpu = NIL(SceneRenderer->:r, move GpuSetup:setup) never fails {
+    if ((r.policy == RendererPolicy.OnlyProcessor) || (string_byte_length(setup.driver_path) == 0i64) || (r.state != GpuState.Off)) { pass NIL; }
+    r.setup = move(setup);
+    r.state = GpuState.Waiting;
+    pass NIL;
+};
+fixed int64:LOSSES = 3i64;
+fixed int64:LOSSES_WITHIN_NS = 600000000000i64;
+func:gpu_was_lost = NIL(SceneRenderer->:r, int64:now_ns) never fails {
+    if (now_ns - r.lost_ns > LOSSES_WITHIN_NS) { r.losses = 0i64; }
+    r.losses = r.losses + 1i64;
+    r.lost_ns = now_ns;
+    // After a quarter of a second, a second, four seconds
+    r.retry_ns = now_ns + (62500000i64 << (2i64 * (raw lower_of(r.losses, 8i64))));
+    r.state = is (r.losses >= LOSSES) : GpuState.Off : GpuState.Waiting;
+    pass NIL;
+};
+async func:leave_gpu = NIL(SceneRenderer->:r) {
+    r.seed = raw gpu_seed(@r.gpu);
+    Result<NIL>:e = await gpu_stop(@r.gpu);
+    if (e.is_error) { }
+    pass NIL;
+};
+// What can be done while there is nothing to draw: one step of beginning the GPU, which takes from less than a millisecond to some tens. True when there is more to do now. The clock is that of
+// draw_scene.
+pub async func:work_ahead = bool(SceneRenderer->:r, int64:now_ns) {
+    if (r.state == GpuState.Off) { pass false; }
+    if (r.state == GpuState.Ready) {
+        Result<bool>:c = await gpu_compile_next(@r.gpu, @r.assets.shaders);
+        if (c.is_error) { relay (await leave_gpu(r)); drop gpu_was_lost(r, now_ns); pass false; }
+        pass (c ?| false);
+    }
+    if (r.state == GpuState.Waiting) {
+        if (now_ns < r.retry_ns) { pass false; }
+        GpuInitDesc:d = raw gpu_init_desc(r.setup.driver_path);
+        d.cache_dir = string_concat(r.setup.cache_dir, "");
+        d.env = string_concat(r.setup.env, "");
+        d.display_dev = r.setup.display_dev;
+        d.x11_visual = r.setup.x_visual;
+        d.restart_seed = r.seed;
+        Result<NIL>:e = await gpu_start(@r.gpu, @d);
+        if (e.is_error) {
+            if (e.err == EGpuUnsupported) { r.state = GpuState.Off; } else { drop gpu_was_lost(r, now_ns); }
+            pass false;
+        }
+        r.state = GpuState.Starting;
+        pass true;
+    }
+    Result<bool>:p = await gpu_step(@r.gpu);
+    if (p.is_error) { relay (await leave_gpu(r)); drop gpu_was_lost(r, now_ns); pass false; }
+    if (!(p ?| false)) { pass true; }
+    // A device that is a program itself is slower than the processor's own renderer
+    if (r.gpu.software && (r.policy != RendererPolicy.OnlyGpu)) { relay (await leave_gpu(r)); r.state = GpuState.Off; pass false; }
+    r.state = GpuState.Ready;
+    drop gpu_blurs(@r.gpu, !r.plain);
+    pass true;
+};
+// Ends the GPU's driver. Everything else needs no end.
+pub async func:end_renderer = NIL(SceneRenderer->:r) {
+    if ((r.state == GpuState.Ready) || (r.state == GpuState.Starting)) { relay (await leave_gpu(r)); }
+    r.state = GpuState.Off;
+    pass NIL;
+};
+
+// --- Surfaces
+
+fixed int64:SURFACE_BITS = 12i64;
+func:place_of = int64(SceneRenderer->:r, SurfaceId:s) never fails {
+    int64:i = s.id & 4095i64;
+    if ((s.id <= 0i64) || (i >= r.surfaces.count)) { pass 0i64; }
+    pass is (r.surfaces[i].id == s.id) : i : 0i64;
+};
+
+// NO_SURFACE when there is no memory for it, or no such screen.
+pub async func:open_surface = SurfaceId(SceneRenderer->:r, move SurfaceDesc:desc) {
+    int64:i = 1i64;
+    while (i < r.surfaces.count) decreases (r.surfaces.count - i) { if (r.surfaces[i].id <= 0i64) { break; } i = i + 1i64; }
+    if (i > 4095i64) { pass NO_SURFACE; }
+    if (i == r.surfaces.count) { drop list_push(@r.surfaces, raw no_surface(0i64 - i)); }
+    if (!(raw fb_attach(@r.processor, i, @desc))) { pass NO_SURFACE; }
+    drop fb_quality(@r.processor, i, is (r.plain) : FbQuality.NoBlur : FbQuality.Full);
+    int64:id = (0i64 - r.surfaces[i].id) + (1i64 << SURFACE_BITS);
+    r.surfaces[i] = raw no_surface(id);
+    r.surfaces[i].desc = move(desc);
+    pass SurfaceId{ id: id };
+};
+pub async func:close_surface = NIL(SceneRenderer->:r, SurfaceId:s) {
+    int64:i = raw place_of(r, s);
+    if (i == 0i64) { pass NIL; }
+    drop fb_detach(@r.processor, i);
+    Result<NIL>:e = await gpu_detach(@r.gpu, i);
+    if (e.is_error) { }
+    r.surfaces[i] = raw no_surface(0i64 - s.id);
+    pass NIL;
+};
+// Another size, in pixels. The next picture is drawn as a whole.
+pub func:resize_surface = bool(SceneRenderer->:r, SurfaceId:s, int64:width, int64:height) never fails {
+    int64:i = raw place_of(r, s);
+    if (i == 0i64) { pass false; }
+    if ((width == r.surfaces[i].desc.width) && (height == r.surfaces[i].desc.height)) { pass true; }
+    if (!(raw fb_resize(@r.processor, i, width, height))) { pass false; }
+    r.surfaces[i].desc.width = width;
+    r.surfaces[i].desc.height = height;
+    r.surfaces[i].past.there = false;
+    pass true;
+};
+
+// Where the slot `n` of the caller's is from now on, for the scenes of one surface. `move_by` makes one that only moves.
+pub func:set_host_slot = NIL(SceneRenderer->:r, SurfaceId:s, int64:n, SlotNow:at) never fails {
+    int64:i = raw place_of(r, s);
+    if ((i == 0i64) || (n < 0i64) || (n >= MOST_SLOTS)) { pass NIL; }
+    while (r.surfaces[i].hosts.count <= n) decreases (n + 1i64 - r.surfaces[i].hosts.count) { drop list_push(@r.surfaces[i].hosts, SLOT_RESTS); }
+    r.surfaces[i].hosts[n] = SlotNow{ m: raw good_affine(at.m), opacity: raw between(at.opacity, 0i64, 255i64) };
+    pass NIL;
+};
+// In logical units with 6 fractional bits.
+pub func:move_by = SlotNow(int64:dx, int64:dy, int64:scale_120) pure never fails {
+    SlotNow:n = SLOT_RESTS;
+    n.m.dx = (raw in_pixels(dx, scale_120)) << 10i64;
+    n.m.dy = (raw in_pixels(dy, scale_120)) << 10i64;
+    pass n;
+};
+
+// --- Frames
+
+func:refused = FrameResult(FrameEnd:e) never fails { pass FrameResult{ became: e, drawn_by: RendererKind.Processor, picture: NO_BUFFER }; };
+
+fixed int64:MOST_NS = 2305843009213693952i64;         // 73 years, either way
+// Draws a scene for a surface. It has to be finished, by end_scene, and of the surface's size. `now_ns` is the moment that it shows, of any clock that only goes forward.
+pub async func:draw_scene = FrameResult(SceneRenderer->:r, SurfaceId:s, Scene->:scene, int64:now_ns) {
+    r.stats = NO_FRAME;
+    r.stats.commands = scene.cmds.count;
+    int64:made = r.assets.glyphs.made + r.assets.shapes.made;
+    int64:began = mono_now();
+    FrameResult:q = relay (await draw_somehow(r, s, scene, raw between(now_ns, -MOST_NS, MOST_NS)));
+    r.stats.drawn_by = q.drawn_by;
+    r.stats.made = r.assets.glyphs.made + r.assets.shapes.made - made;
+    int64:i = 0i64;
+    while (i < r.damage.count) decreases (r.damage.count - i) { r.stats.damage = r.stats.damage + ((r.damage[i].x1 - r.damage[i].x0) * (r.damage[i].y1 - r.damage[i].y0)); i = i + 1i64; }
+    if (q.became != FrameEnd.Shown) { pass q; }
+    drop note_frame(@r.times, mono_now() - began, r.most_ns);
+    if ((raw no_blur(@r.times)) != r.plain) { drop use_blurs(r, r.plain); }
+    pass q;
+};
+// Whether blurs are drawn, or the colours that stand in for them.
+func:use_blurs = NIL(SceneRenderer->:r, bool:blurs) never fails {
+    r.plain = !blurs;
+    int64:i = 1i64;
+    while (i < r.surfaces.count) decreases (r.surfaces.count - i) {
+        if (r.surfaces[i].id > 0i64) { drop fb_quality(@r.processor, i, is (blurs) : FbQuality.Full : FbQuality.NoBlur); r.surfaces[i].past.there = false; }
+        i = i + 1i64;
+    }
+    drop gpu_blurs(@r.gpu, blurs);
+    pass NIL;
+};
+async func:draw_somehow = FrameResult(SceneRenderer->:r, SurfaceId:s, Scene->:scene, int64:now_ns) {
+    int64:i = raw place_of(r, s);
+    drop list_clear(@r.damage);
+    if (i == 0i64) { pass (raw refused(FrameEnd.Gone)); }
+    if ((scene.fault != SceneFault.None) || (scene.open.count != 0i64)) { pass (raw refused(FrameEnd.Refused)); }
+    if ((scene.width != r.surfaces[i].desc.width) || (scene.height != r.surfaces[i].desc.height)) { pass (raw refused(FrameEnd.OtherSize)); }
+    if ((scene.width == 0i64) || (scene.height == 0i64)) { pass (raw refused(FrameEnd.Hidden)); }
+    if ((r.state == GpuState.Ready) && (!r.surfaces[i].only_here) && (r.surfaces[i].desc.kind != SurfaceKind.Screen)) {
+        drop look(r, i, scene, now_ns, true);
+        Result<FrameResult>:e = await draw_by_gpu(r, i, scene);
+        if (e.is_error) {
+            if (raw gpu_is_gone(@r.gpu)) { relay (await leave_gpu(r)); drop gpu_was_lost(r, now_ns); } else { r.surfaces[i].only_here = true; }
+        }
+        else {
+            FrameResult:q = e ?| (raw refused(FrameEnd.Refused));
+            if (q.became != FrameEnd.Refused) { pass q; }
+        }
+        // The same frame, all of it, by the other one
+        r.fallbacks = r.fallbacks + 1i64;
+        drop list_clear(@r.damage);
+        drop gpu_forget(@r.gpu, i);
+        r.surfaces[i].past.there = false;
+    }
+    drop look(r, i, scene, now_ns, false);
+    pass (relay draw_by_processor(r, i, scene));
+};
+// Where everything is now, and how often what lies elsewhere has changed.
+func:look = NIL(SceneRenderer->:r, int64:i, Scene->:scene, int64:now_ns, bool:by_gpu) never fails {
+    drop list_clear(@r.view.turns);
+    int64:k = 0i64;
+    while (k < scene.cmds.count) decreases (scene.cmds.count - k) {
+        int64:turn = raw turn_of(@r.assets, @scene.cmds[k], r.gpu.drawn_there[0i64...(is (by_gpu) : r.gpu.drawn_there.count : 0i64)]);
+        drop list_push(@r.view.turns, turn);
+        k = k + 1i64;
+    }
+    int64:began = mono_now();
+    drop look_at(scene, r.surfaces[i].hosts[0i64...r.surfaces[i].hosts.count], now_ns, @r.view);
+    r.stats.look_ns = mono_now() - began;
+    pass NIL;
+};
+
+func:is_unchanged = bool(Changes->:g) never fails { pass ((!g.everything) && (!g.scrolled) && (g.boxes.count == 0i64)); };
+
+func:draw_by_processor = FrameResult(SceneRenderer->:r, int64:i, Scene->:scene) {
+    if (r.surfaces[i].by != RendererKind.Processor) { r.surfaces[i].past.there = false; r.surfaces[i].by = RendererKind.Processor; }
+    drop find_changes(@r.surfaces[i].past, scene, @r.view, true, @r.changes);
+    if (raw is_unchanged(@r.changes)) { pass (raw refused(FrameEnd.Unchanged)); }
+    int64:began = mono_now();
+    drop supply_frame(@r.assets, scene, @r.view, true, @r.supplies);
+    int64:supplied = mono_now();
+    FrameResult:q = raw fb_draw(@r.processor, i, scene, @r.view, @r.supplies, @r.changes, @r.assets.atlas, @r.damage);
+    r.stats.supply_ns = supplied - began;
+    r.stats.draw_ns = mono_now() - supplied;
+    // npkrender-fb has drawn it whether it could be shown or not, and shows it with the next one
+    if (q.became == FrameEnd.Refused) { r.surfaces[i].past.there = false; } else { drop keep_past(@r.surfaces[i].past, scene, @r.view, @r.changes); }
+    pass q;
+};
+
+// Fails when the device is lost. Refused when it can't draw this.
+async func:draw_by_gpu = FrameResult(SceneRenderer->:r, int64:i, Scene->:scene) {
+    if (!(raw gpu_has(@r.gpu, i))) {
+        GpuPlace:p = raw g.place_of(@r.surfaces[i].desc);
+        Result<NIL>:a = await gpu_attach(@r.gpu, i, p);
+        if (a.is_error) {
+            if ((p.way == GpuWay.Copied) || (raw gpu_is_gone(@r.gpu))) { fail EGpuLost; }
+            // It can't show this window by itself, or make images that the window system takes: through shared memory it can
+            r.surfaces[i].desc.way = GpuWay.Copied;
+            p.way = GpuWay.Copied;
+            relay (await gpu_attach(@r.gpu, i, p));
+        }
+    }
+    if (r.surfaces[i].by != RendererKind.Gpu) { r.surfaces[i].past.there = false; r.surfaces[i].by = RendererKind.Gpu; }
+    drop find_changes(@r.surfaces[i].past, scene, @r.view, false, @r.changes);
+    if (raw is_unchanged(@r.changes)) { pass FrameResult{ became: FrameEnd.Unchanged, drawn_by: RendererKind.Gpu, picture: NO_BUFFER }; }
+    int64:began = mono_now();
+    drop supply_frame(@r.assets, scene, @r.view, false, @r.supplies);
+    int64:supplied = mono_now();
+    FrameResult:q = relay (await gpu_draw(@r.gpu, i, scene, @r.view, @r.supplies, @r.changes, @r.assets, @r.damage));
+    r.stats.supply_ns = supplied - began;
+    r.stats.draw_ns = mono_now() - supplied;
+    r.stats.batches = r.gpu.lowering.d.batches.count;
+    r.stats.lower_ns = r.gpu.lower_ns;
+    if (q.became != FrameEnd.Shown) { pass q; }
+    drop keep_past(@r.surfaces[i].past, scene, @r.view, @r.changes);
+    if ((r.surfaces[i].desc.kind == SurfaceKind.Shared) && (r.surfaces[i].desc.way == GpuWay.Copied)) {
+        // Read back, and handed to the window system like the pictures of the processor
+        int64:n = 4i64 * (scene.width * scene.height);
+        if (r.back.len < n) { r.back = buffer_new(n); }
+        relay (await gpu_read_back(@r.gpu, i, @r.back, n));
+        q = raw fb_hand_over(@r.processor, i, r.back[0i64...n]);
+        q.drawn_by = RendererKind.Gpu;
+        // There was no buffer free: nobody has seen it
+        if (q.became != FrameEnd.Shown) { r.surfaces[i].past.there = false; }
+    }
+    pass q;
+};
+
+// The pixels of the last picture: four bytes each, blue first, multiplied by alpha. False when there is none, or `out` is too short.
+pub async func:read_surface = bool(SceneRenderer->:r, SurfaceId:s, uint8[]:out) {
+    int64:i = raw place_of(r, s);
+    if (i == 0i64) { pass false; }
+    if (r.surfaces[i].by == RendererKind.Processor) { pass (raw fb_read(@r.processor, i, out)); }
+    if (r.state != GpuState.Ready) { pass false; }
+    Result<bool>:e = await gpu_read(@r.gpu, i, out);
+    pass (e ?| false);
+};
+
+// The last picture as a file. `length` is 0 when there is none.
+pub async func:surface_as_file = PictureFile(SceneRenderer->:r, SurfaceId:s, FileKind:kind) {
+    int64:i = raw place_of(r, s);
+    PictureFile:none = PictureFile{ bytes: buffer_new(0i64), length: 0i64 };
+    if (i == 0i64) { pass none; }
+    int64:width = r.surfaces[i].desc.width;
+    int64:height = r.surfaces[i].desc.height;
+    buffer:px = buffer_new(4i64 * (width * height));
+    bool:there = relay (await read_surface(r, s, px[0i64...px.len]));
+    if (!there) { pass none; }
+    pass (raw picture_file(@r.assets.pictures, kind, width, height, px[0i64...px.len], 4i64 * width));
+};
+
+// --- For hosts with a window system
+
+// The host has given a picture to its window system; and the window system doesn't need it any more. A surface has a few buffers: draw_scene says Busy when all of them are away.
+pub func:surface_shown = NIL(SceneRenderer->:r, SurfaceId:s, FrameBuffer:picture) never fails {
+    int64:i = raw place_of(r, s);
+    if (i == 0i64) { pass NIL; }
+    if (picture.kind == BufferKind.Shared) { drop fb_shown(@r.processor, i, picture.slot); }
+    if (picture.kind == BufferKind.Handed) { drop gpu_shown(@r.gpu, i, picture.slot); }
+    pass NIL;
+};
+pub func:surface_released = NIL(SceneRenderer->:r, SurfaceId:s, FrameBuffer:picture) never fails {
+    int64:i = raw place_of(r, s);
+    if (i == 0i64) { pass NIL; }
+    if (picture.kind == BufferKind.Shared) { drop fb_released(@r.processor, i, picture.slot, picture.turn); }
+    if (picture.kind == BufferKind.Handed) { drop gpu_released(@r.gpu, i, picture.slot); }
+    pass NIL;
+};
+// The file and the layout of an image of the GPU, to make a buffer of the window system of, once for each `slot`. `file` is -1 when there is no such image.
+pub func:surface_image = GpuDmaBufImage(SceneRenderer->:r, SurfaceId:s, FrameBuffer:picture) never fails { pass (raw gpu_image(@r.gpu, raw place_of(r, s), picture.slot)); };
+
+// --- For hosts of a screen without a window system
+
+// A file that can be read when the screen has shown a frame, or when something has been plugged in: screen_events then. -1 for a surface that is no screen.
+pub func:screen_file = int64(SceneRenderer->:r, SurfaceId:s) never fails { pass (raw fb_screen_file(@r.processor, raw place_of(r, s))); };
+pub func:screen_events = NIL(SceneRenderer->:r, SurfaceId:s) never fails { drop fb_screen_events(@r.processor, raw place_of(r, s)); pass NIL; };
+// Another session has the screen now; and this one has it back: everything is drawn again.
+pub func:pause_screen = NIL(SceneRenderer->:r, SurfaceId:s) never fails { drop fb_screen_pause(@r.processor, raw place_of(r, s), true); pass NIL; };
+pub func:resume_screen = NIL(SceneRenderer->:r, SurfaceId:s) never fails {
+    int64:i = raw place_of(r, s);
+    drop fb_screen_pause(@r.processor, i, false);
+    r.surfaces[i].past.there = false;
+    pass NIL;
+};

@@ -1,0 +1,741 @@
+mod:scene_builder;
+
+// Makes a scene: calls from the back to the front, in logical units with 6 fractional bits and with colours as 0xAARRGGBB that aren't multiplied by alpha. What lies on edges between units goes to
+// whole pixels here, once, for every renderer the same. A mistake, like a layer that is never closed, is kept in `fault`, and end_scene says it.
+use "../contracts/geometry.npk".*;
+use "../contracts/scene.npk".*;
+use "../assets/keys.npk".*;
+use "./outline_words.npk".*;
+
+// --- The scene as a whole
+
+pub func:new_scene = Scene() never fails {
+    Scene:s = Scene{ width: 0i64, height: 0i64, scale_120: 120i64, paper: 0u32, version: 0i64, cmds: raw list_init::<SceneCmd>(16i64), clips: raw list_init::<SceneClip>(8i64), slots: raw list_init::<SceneSlot>(4i64),
+                gradients: raw list_init::<SceneGradient>(2i64), stops: raw list_init::<SceneStop>(4i64), glyphs: raw list_init::<SceneGlyph>(64i64), outlines: raw list_init::<int32>(16i64),
+                params: raw list_init::<uint8>(4i64), fault: SceneFault.None, open: raw list_init::<OpenThing>(4i64), stepped: raw list_init::<SceneCmd>(0i64), layers: 0i64, clip: 0i64, slot: 0i64, node: 0i64, origin: PointQ6{ x: 0i64, y: 0i64 } };
+    drop begin_scene(@s, 0i64, 0i64, 120i64, 0u32);
+    pass move(s);
+};
+
+// Empties it, for a picture of this size in pixels, `scale_120` of which there are for 120 units. The paper is under everything: one with alpha below 255 is for windows that something shines through.
+pub func:begin_scene = NIL(Scene->:s, int64:width, int64:height, int64:scale_120, uint32:paper) never fails {
+    drop list_clear(@s.cmds);
+    drop list_clear(@s.clips);
+    drop list_clear(@s.slots);
+    drop list_clear(@s.gradients);
+    drop list_clear(@s.stops);
+    drop list_clear(@s.glyphs);
+    drop list_clear(@s.outlines);
+    drop list_clear(@s.params);
+    drop list_clear(@s.open);
+    drop list_clear(@s.stepped);
+    s.width = raw between(width, 0i64, 32768i64);
+    s.height = raw between(height, 0i64, 32768i64);
+    s.scale_120 = raw between(scale_120, LEAST_SCALE, MOST_SCALE);
+    s.paper = raw premultiplied(paper);
+    s.version = (s.version + 1i64) & 4611686018427387903i64;
+    s.fault = SceneFault.None;
+    s.layers = 0i64;
+    s.clip = 0i64;
+    s.slot = 0i64;
+    s.node = 0i64;
+    s.origin = PointQ6{ x: 0i64, y: 0i64 };
+    drop list_push(@s.clips, SceneClip{ parent: 0i64, slot: 0i64, box: PixelBox{ x0: 0i64, y0: 0i64, x1: s.width, y1: s.height }, round: false, edge: BoxQ6{ x0: 0i64, y0: 0i64, x1: 0i64, y1: 0i64 }, radii: SQUARE });
+    drop list_push(@s.slots, STAY);
+    pass NIL;
+};
+
+func:mistake = NIL(Scene->:s, SceneFault:f) never fails { if (s.fault == SceneFault.None) { s.fault = f; } pass NIL; };
+
+// True when all is well. A scene with a fault isn't drawn.
+pub func:end_scene = SceneFault(Scene->:s) never fails {
+    if (s.open.count != 0i64) { drop mistake(s, SceneFault.NotClosed); }
+    pass s.fault;
+};
+
+// c with its colours multiplied by its alpha.
+pub func:premultiplied = uint32(uint32:c) pure never fails {
+    uint32:a = c >> 24u32;
+    if (a == 255u32) { pass c; }
+    uint32:r = (((c >> 16u32) & 255u32) * a) + 128u32;
+    uint32:g = (((c >> 8u32) & 255u32) * a) + 128u32;
+    uint32:b = ((c & 255u32) * a) + 128u32;
+    pass (a << 24u32) | (((r + (r >> 8u32)) >> 8u32) << 16u32) | (((g + (g >> 8u32)) >> 8u32) << 8u32) | ((b + (b >> 8u32)) >> 8u32);
+};
+
+// --- Where the calls that follow are
+
+// A number that comes with every command that follows, for whoever looks at the scene later.
+pub func:set_node = NIL(Scene->:s, int64:node) never fails { s.node = node; pass NIL; };
+// The point that coordinates are counted from. The one before is given back.
+pub func:set_origin = PointQ6(Scene->:s, PointQ6:at) never fails { PointQ6:was = s.origin; s.origin = PointQ6{ x: raw near_enough(at.x), y: raw near_enough(at.y) }; pass was; };
+
+// Whatever a caller gives is brought near enough before anything is added to it, so that nothing gets too large for a number.
+func:across = int64(Scene->:s, int64:x) never fails { pass ((raw near_enough(x)) + s.origin.x); };
+func:down = int64(Scene->:s, int64:y) never fails { pass ((raw near_enough(y)) + s.origin.y); };
+// A box as whole pixels: what touches it touches it still.
+pub func:snapped = PixelBox(Scene->:s, BoxQ6:b) never fails {
+    pass PixelBox{ x0: raw pixel_edge(raw across(s, b.x0), s.scale_120), y0: raw pixel_edge(raw down(s, b.y0), s.scale_120), x1: raw pixel_edge(raw across(s, b.x1), s.scale_120), y1: raw pixel_edge(raw down(s, b.y1), s.scale_120) };
+};
+pub func:length_px = int64(Scene->:s, int64:logical_q6) never fails { pass (raw in_pixels(logical_q6, s.scale_120)); };
+func:corners_px = Corners(Scene->:s, Corners:r) never fails {
+    pass Corners{ top_left: raw higher_of(raw in_pixels(r.top_left, s.scale_120), 0i64), top_right: raw higher_of(raw in_pixels(r.top_right, s.scale_120), 0i64),
+                  bottom_right: raw higher_of(raw in_pixels(r.bottom_right, s.scale_120), 0i64), bottom_left: raw higher_of(raw in_pixels(r.bottom_left, s.scale_120), 0i64) };
+};
+// The width of a line: whole pixels, and at least one where there is a line at all.
+pub func:line_px = int64(int64:logical_q6, int64:scale_120) pure never fails {
+    if (logical_q6 <= 0i64) { pass 0i64; }
+    pass (raw higher_of(((raw in_pixels(logical_q6, scale_120)) + 31i64) >> 6i64, 1i64));
+};
+
+func:open_up = NIL(Scene->:s, OpenKind:kind, int64:cmd) never fails {
+    if (s.open.count >= MOST_OPEN) { drop mistake(s, SceneFault.TooDeep); }
+    drop list_push(@s.open, OpenThing{ kind: kind, cmd: cmd, clip: s.clip, slot: s.slot, inside: false });
+    pass NIL;
+};
+// The last thing that was opened, if it is of this kind.
+func:close_last = OpenThing(Scene->:s, OpenKind:kind) never fails {
+    OpenThing:none = OpenThing{ kind: OpenKind.Slot, cmd: -1i64, clip: s.clip, slot: s.slot, inside: false };
+    if (s.open.count == 0i64) { drop mistake(s, SceneFault.NotOpen); pass none; }
+    OpenThing:o = s.open[s.open.count - 1i64];
+    bool:fits = ((o.kind == kind) || ((kind == OpenKind.Clip) && (o.kind == OpenKind.ShapeClip)));
+    if (!fits) { drop mistake(s, SceneFault.NotOpen); pass none; }
+    drop list_truncate(@s.open, s.open.count - 1i64);
+    s.clip = o.clip;
+    s.slot = o.slot;
+    pass o;
+};
+
+// --- Slots
+
+pub func:add_slot = int64(Scene->:s, SceneSlot:q) never fails {
+    if ((q.parent < 0i64) || (q.parent >= s.slots.count)) { drop mistake(s, SceneFault.BadNumber); pass 0i64; }
+    if (s.slots.count >= MOST_SLOTS) { drop mistake(s, SceneFault.TooMuch); pass 0i64; }
+    SceneSlot:own = q;
+    own.matrix = raw good_affine(q.matrix);
+    own.middle = PointQ6{ x: raw near_enough(q.middle.x), y: raw near_enough(q.middle.y) };
+    own.amount_x = raw near_enough(q.amount_x);
+    own.amount_y = raw near_enough(q.amount_y);
+    own.period_ns = raw between(q.period_ns, 1000000i64, 86400000000000i64);
+    own.low = raw between(q.low, 0i64, 255i64);
+    own.high = raw between(q.high, 0i64, 255i64);
+    drop list_push(@s.slots, own);
+    pass s.slots.count - 1i64;
+};
+// Everything up to close_slot is moved by this slot, and with it by the one that is open around it.
+pub func:open_slot = NIL(Scene->:s, SceneSlot:q) never fails {
+    SceneSlot:own = q;
+    own.parent = s.slot;
+    int64:n = raw add_slot(s, own);
+    drop open_up(s, OpenKind.Slot, -1i64);
+    s.slot = n;
+    pass NIL;
+};
+pub func:close_slot = NIL(Scene->:s) never fails { discard(raw close_last(s, OpenKind.Slot)); pass NIL; };
+// The slot that the caller moves with set_host_slot of the renderer, by this number.
+pub func:host_slot = SceneSlot(int64:host, bool:turns) pure never fails { SceneSlot:q = STAY; q.kind = SlotKind.Host; q.host = host; q.turns = turns; pass q; };
+
+// Whether a slot, with those around it, never does more than move.
+pub func:slot_only_moves = bool(Scene->:s, int64:slot) never fails {
+    int64:i = slot;
+    while (i > 0i64) decreases i {
+        SceneSlot:q = s.slots[i];
+        if ((q.kind == SlotKind.Spin) || ((q.kind == SlotKind.Host) && q.turns) || ((q.kind == SlotKind.Still) && (!(raw only_moves(q.matrix))))) { pass false; }
+        if (q.parent >= i) { pass false; }
+        i = q.parent;
+    }
+    pass true;
+};
+
+// --- Clips
+
+// Whether nothing that is drawn now can be seen, wherever the slots are.
+func:is_hidden = bool(Scene->:s) never fails { pass ((s.fault != SceneFault.None) || (raw is_nowhere(s.clips[s.clip].box))); };
+
+// The clip around that has corners, or edges between pixels, or 0.
+func:round_around = int64(Scene->:s, int64:clip) never fails {
+    int64:i = clip;
+    while (i > 0i64) decreases i { if (s.clips[i].round) { pass i; } i = s.clips[i].parent; }
+    pass 0i64;
+};
+
+func:clip_to = NIL(Scene->:s, PixelBox:box, bool:round, BoxQ6:edge, Corners:radii) never fails {
+    SceneClip:around = s.clips[s.clip];
+    PixelBox:b = box;
+    if (around.slot == s.slot) { b = raw common_box(box, around.box); }
+    if (s.clips.count >= MOST_CMDS) { drop mistake(s, SceneFault.TooMuch); pass NIL; }
+    drop list_push(@s.clips, SceneClip{ parent: s.clip, slot: s.slot, box: b, round: round, edge: edge, radii: radii });
+    s.clip = s.clips.count - 1i64;
+    pass NIL;
+};
+
+func:corners_are_square = bool(Corners:r) pure never fails { pass ((r.top_left == 0i64) && (r.top_right == 0i64) && (r.bottom_right == 0i64) && (r.bottom_left == 0i64)); };
+
+// Nothing is seen outside of a box with corners, up to close_clip.
+pub func:open_clip = NIL(Scene->:s, BoxQ6:box, Corners:radii) never fails {
+    PixelBox:b = raw snapped(s, box);
+    if (raw is_nowhere(b)) { b = NOWHERE; }
+    Corners:r = raw corners_px(s, radii);
+    bool:square = raw corners_are_square(r);
+    if ((raw slot_only_moves(s, s.slot)) && (square || ((raw round_around(s, s.clip)) == 0i64))) {
+        drop open_up(s, OpenKind.Clip, -1i64);
+        drop clip_to(s, b, !square, raw in_64ths(b), r);
+        pass NIL;
+    }
+    // A second one with corners, or one that turns: by an outline
+    int64:from = s.outlines.count;
+    drop round_box_outline(@s.outlines, raw in_64ths(b), r);
+    drop shape_clip(s, from, IN_64THS, false, b);
+    pass NIL;
+};
+// A box in 64ths of a pixel, whose edges stay where they are. One pixel at an edge is cut in part.
+pub func:open_box_clip_px = NIL(Scene->:s, BoxQ6:box) never fails {
+    BoxQ6:e = BoxQ6{ x0: raw near_enough(box.x0), y0: raw near_enough(box.y0), x1: raw near_enough(box.x1), y1: raw near_enough(box.y1) };
+    PixelBox:b = raw pixels_around(e);
+    if ((e.x0 >= e.x1) || (e.y0 >= e.y1)) { b = NOWHERE; e = raw in_64ths(NOWHERE); }
+    bool:whole = (((e.x0 | e.y0 | e.x1 | e.y1) & 63i64) == 0i64);
+    int64:i = raw round_around(s, s.clip);
+    // Two boxes are one
+    if ((!whole) && (i > 0i64)) {
+        SceneClip:o = s.clips[i];
+        if ((o.slot == s.slot) && (raw corners_are_square(o.radii))) {
+            e = BoxQ6{ x0: raw higher_of(e.x0, o.edge.x0), y0: raw higher_of(e.y0, o.edge.y0), x1: raw lower_of(e.x1, o.edge.x1), y1: raw lower_of(e.y1, o.edge.y1) };
+            if ((e.x0 >= e.x1) || (e.y0 >= e.y1)) { b = NOWHERE; e = raw in_64ths(NOWHERE); }
+            i = 0i64;
+        }
+    }
+    if ((raw slot_only_moves(s, s.slot)) && (whole || (i == 0i64))) {
+        drop open_up(s, OpenKind.Clip, -1i64);
+        drop clip_to(s, b, !whole, e, SQUARE);
+        pass NIL;
+    }
+    int64:from = s.outlines.count;
+    drop round_box_outline(@s.outlines, e, SQUARE);
+    drop shape_clip(s, from, IN_64THS, false, b);
+    pass NIL;
+};
+// The same with an outline: `m` brings its units to pixels.
+func:shape_clip = NIL(Scene->:s, int64:from, Transform:m, bool:even_odd, PixelBox:around) never fails {
+    int64:at = s.cmds.count;
+    drop open_up(s, OpenKind.ShapeClip, at);
+    SceneCmd:c = EMPTY_CMD;
+    c.kind = SceneKind.Layer;
+    c.bounds = around;
+    // Of the mask that closing it makes
+    c.from = from;
+    c.count = s.outlines.count - from;
+    c.matrix = m;
+    c.even_odd = even_odd;
+    drop put_cmd(s, c);
+    if (raw slot_only_moves(s, s.slot)) { drop clip_to(s, around, false, raw in_64ths(around), SQUARE); }
+    pass NIL;
+};
+// Nothing is seen outside of an outline. `m` brings its units to logical ones.
+pub func:open_shape_clip = NIL(Scene->:s, fixed int32[]:outline, Transform:m, bool:even_odd) never fails { drop open_shape_clip_px(s, outline, raw to_pixels(s, m), even_odd); pass NIL; };
+pub func:open_shape_clip_px = NIL(Scene->:s, fixed int32[]:outline, Transform:m, bool:even_odd) never fails {
+    int64:from = raw keep_outline(s, outline);
+    Transform:good = raw good_affine(m);
+    drop shape_clip(s, from, good, even_odd, raw outline_bounds(s.outlines[from...s.outlines.count], good));
+    pass NIL;
+};
+// What is in it is a layer, of which the outline is left. A layer that nothing was drawn into is taken back.
+func:end_shape_clip = NIL(Scene->:s, int64:cmd) never fails {
+    if (cmd >= s.cmds.count) { pass NIL; }
+    SceneCmd:l = s.cmds[cmd];
+    if (s.cmds.count == cmd + 1i64) { drop list_truncate(@s.cmds, cmd); pass NIL; }
+    s.cmds[cmd].from = 0i64;
+    s.cmds[cmd].count = 0i64;
+    s.cmds[cmd].matrix = AS_IT_IS;
+    s.cmds[cmd].even_odd = false;
+    SceneCmd:c = EMPTY_CMD;
+    c.kind = SceneKind.Mask;
+    c.bounds = l.bounds;
+    drop put_cmd(s, c);
+    c = EMPTY_CMD;
+    c.kind = SceneKind.Shape;
+    c.bounds = l.bounds;
+    c.from = l.from;
+    c.count = l.count;
+    c.matrix = l.matrix;
+    c.even_odd = l.even_odd;
+    c.color = 4294967295u32;
+    c.outline = raw key_of_words(KEY_START, s.outlines[l.from...(l.from + l.count)]);
+    drop put_cmd(s, c);
+    c = EMPTY_CMD;
+    drop put_cmd(s, c);
+    drop put_cmd(s, c);
+    pass NIL;
+};
+pub func:close_clip = NIL(Scene->:s) never fails {
+    OpenThing:o = raw close_last(s, OpenKind.Clip);
+    if (o.kind != OpenKind.ShapeClip) { pass NIL; }
+    drop end_shape_clip(s, o.cmd);
+    pass NIL;
+};
+
+// A clip with an outline is a layer, and what is put into a layer finds there only what the layer has. So a layer that takes in what is behind it can't be in one, and neither can a mask, that cuts
+// the layer around it: the clip is closed before them, and opened again inside of them.
+// The entries of s.open from the last layer or mask on.
+func:own_part = int64(Scene->:s) never fails {
+    int64:i = s.open.count;
+    while (i > 0i64) decreases i {
+        OpenKind:k = s.open[i - 1i64].kind;
+        if ((k == OpenKind.Layer) || (k == OpenKind.Mask)) { pass i; }
+        i = i - 1i64;
+    }
+    pass 0i64;
+};
+// Closes the clips with outlines among the entries from `from` to `to`, and gives back whether there are any. The entries stay.
+func:step_out = bool(Scene->:s, int64:from, int64:to) never fails {
+    int64:clip = s.clip;
+    int64:slot = s.slot;
+    bool:some = false;
+    int64:i = to;
+    while (i > from) decreases (i - from) {
+        i = i - 1i64;
+        OpenThing:o = s.open[i];
+        if (o.kind != OpenKind.ShapeClip) { continue; }
+        some = true;
+        SceneCmd:l = EMPTY_CMD;
+        if (o.cmd < s.cmds.count) { l = s.cmds[o.cmd]; }
+        l.key = 0u64;
+        s.clip = o.clip;
+        s.slot = o.slot;
+        drop end_shape_clip(s, o.cmd);
+        // For step_in
+        drop list_push(@s.stepped, l);
+    }
+    s.clip = clip;
+    s.slot = slot;
+    pass some;
+};
+// Opens them again.
+func:step_in = NIL(Scene->:s, int64:from, int64:to) never fails {
+    int64:clip = s.clip;
+    int64:slot = s.slot;
+    int64:i = from;
+    while (i < to) decreases (to - i) {
+        OpenThing:o = s.open[i];
+        if ((o.kind == OpenKind.ShapeClip) && (s.stepped.count > 0i64)) {
+            SceneCmd:l = s.stepped[s.stepped.count - 1i64];
+            drop list_truncate(@s.stepped, s.stepped.count - 1i64);
+            s.clip = o.clip;
+            s.slot = o.slot;
+            s.open[i].cmd = s.cmds.count;
+            drop put_cmd(s, l);
+        }
+        i = i + 1i64;
+    }
+    s.clip = clip;
+    s.slot = slot;
+    pass NIL;
+};
+
+// --- Layers and masks
+
+#[derive(Copy)]
+pub struct:LayerStyle = {
+    int64:opacity;              // 0 to 255
+    Blend:blend;
+    int64:blur;                 // sigma, in logical units, of the blur of what is behind it. 0 for none
+    uint32:stand_in;            // drawn there where nothing is blurred, to save time
+};
+pub fixed LayerStyle:PLAIN_LAYER = LayerStyle{ opacity: 255i64, blend: Blend.Over, blur: 0i64, stand_in: 0u32 };
+
+// Opens one with this command. `needs`: it takes in what the layer around it has.
+func:open_group = NIL(Scene->:s, OpenKind:kind, SceneCmd:c, bool:needs) never fails {
+    int64:from = is (needs) : raw own_part(s) : 0i64;
+    int64:to = s.open.count;
+    bool:inside = is (needs) : raw step_out(s, from, to) : false;
+    drop open_up(s, kind, s.cmds.count);
+    s.open[s.open.count - 1i64].inside = inside;
+    drop put_cmd(s, c);
+    if (inside) { drop step_in(s, from, to); }
+    pass NIL;
+};
+pub func:open_layer = NIL(Scene->:s, LayerStyle:q) never fails {
+    SceneCmd:c = EMPTY_CMD;
+    c.kind = SceneKind.Layer;
+    c.bounds = EVERYWHERE;
+    c.opacity = raw between(q.opacity, 0i64, 255i64);
+    c.blend = q.blend;
+    c.sigma = raw higher_of(raw length_px(s, q.blur), 0i64);
+    c.color = raw premultiplied(q.stand_in);
+    drop open_group(s, OpenKind.Layer, c, (c.blend != Blend.Over) || (c.sigma > 0i64));
+    s.layers = s.layers + 1i64;
+    pass NIL;
+};
+// The end of what was opened with a command of its own.
+func:close_group = bool(Scene->:s, OpenKind:kind) never fails {
+    OpenThing:o = raw close_last(s, kind);
+    if (o.cmd < 0i64) { pass false; }
+    int64:from = is (o.inside) : raw own_part(s) : 0i64;
+    if (o.inside) { discard(raw step_out(s, from, s.open.count)); }
+    drop put_cmd(s, EMPTY_CMD);
+    if (o.inside) { drop step_in(s, from, s.open.count); }
+    pass true;
+};
+pub func:close_layer = NIL(Scene->:s) never fails {
+    if (raw close_group(s, OpenKind.Layer)) { s.layers = s.layers - 1i64; }
+    pass NIL;
+};
+// Inside of a layer: what is drawn up to close_mask says how much is left of what the layer has already, by its alpha or by its luminance.
+pub func:open_mask = NIL(Scene->:s, bool:luminance) never fails {
+    if (s.layers == 0i64) { drop mistake(s, SceneFault.NotOpen); }
+    SceneCmd:c = EMPTY_CMD;
+    c.kind = SceneKind.Mask;
+    c.bounds = EVERYWHERE;
+    c.luminance = luminance;
+    drop open_group(s, OpenKind.Mask, c, true);
+    pass NIL;
+};
+pub func:close_mask = NIL(Scene->:s) never fails { discard(raw close_group(s, OpenKind.Mask)); pass NIL; };
+
+// --- Commands
+
+func:key_of_box = uint64(uint64:k, BoxQ6:b) pure never fails { pass (raw key_two(raw key_two(k, b.x0, b.y0), b.x1, b.y1)); };
+func:number_of = int64(bool:b) pure never fails { pass (is (b) : 1i64 : 0i64); };
+func:gradient_key = uint64(SceneGradient:g) pure never fails {
+    uint64:k = raw key_and(raw key_and(raw key_and(g.key, g.xx), g.yx), g.dx);
+    k = raw key_and(raw key_and(raw key_and(k, g.xy), g.yy), g.dy);
+    pass (raw key_two(raw key_two(k, g.focal_x, g.focal_r), g.kind =>! int64, g.extend =>! int64));
+};
+
+// Everything of a command that decides what is seen. `c.key` has what its lists say already.
+func:key_of = uint64(Scene->:s, SceneCmd->:c) never fails {
+    uint64:k = raw key_two(raw key_with(KEY_START, c.key), c.kind =>! int64, ((raw number_of(c.inset)) | ((raw number_of(c.even_odd)) << 1i64) | ((raw number_of(c.stripes)) << 2i64) | ((raw number_of(c.bold)) << 3i64)
+                                       | ((raw number_of(c.slanted)) << 4i64) | ((raw number_of(c.smooth)) << 5i64) | ((raw number_of(c.tinted)) << 6i64) | ((raw number_of(c.luminance)) << 7i64)));
+    k = raw key_of_box(k, c.box);
+    k = raw key_two(k, c.color => int64, c.border_color => int64);
+    if (!(raw corners_are_square(c.radii))) { k = raw key_two(raw key_two(k, c.radii.top_left, c.radii.top_right), c.radii.bottom_right, c.radii.bottom_left); }
+    k = raw key_two(raw key_two(k, c.border.top, c.border.right), c.border.bottom, c.border.left);
+    if (c.gradient >= 0i64) { k = raw key_with(k, raw gradient_key(s.gradients[c.gradient])); }
+    k = raw key_two(raw key_two(k, c.dx, c.dy), c.spread, c.sigma);
+    if (c.kind == SceneKind.Shape) { k = raw key_and(raw key_and(raw key_and(raw key_with(k, c.outline), c.matrix.xx), c.matrix.yx), c.matrix.dx); k = raw key_and(raw key_and(raw key_and(k, c.matrix.xy), c.matrix.yy), c.matrix.dy); }
+    k = raw key_two(raw key_and(raw key_and(k, c.font), c.thing), c.size, c.opacity);
+    k = raw key_two(raw key_two(k, c.source_x0, c.source_y0), c.source_x1, c.source_y1);
+    pass (raw key_two(raw key_two(k, c.blend =>! int64, c.fallback), c.time_us >> 32i64, c.time_us));
+};
+
+func:put_cmd = NIL(Scene->:s, SceneCmd:c) never fails {
+    if (s.cmds.count >= MOST_CMDS) { drop mistake(s, SceneFault.TooMuch); pass NIL; }
+    SceneCmd:own = c;
+    own.node = s.node;
+    own.slot = s.slot;
+    own.clip = s.clip;
+    if (own.kind != SceneKind.Pop) { own.key = raw key_of(s, @own); }
+    drop list_push(@s.cmds, own);
+    pass NIL;
+};
+// Whether it is worth a command: somebody may see it.
+func:shows = bool(Scene->:s, PixelBox:b) never fails {
+    if ((raw is_nowhere(b)) || (raw is_hidden(s))) { pass false; }
+    SceneClip->:c = @s.clips[s.clip];
+    pass ((c.slot != s.slot) || (raw boxes_meet(c.box, b)));
+};
+func:paint_into = bool(Scene->:s, Paint:p, SceneCmd->:c) never fails {
+    if (p.gradient >= s.gradients.count) { drop mistake(s, SceneFault.BadNumber); pass false; }
+    c.gradient = is (p.gradient < 0i64) : -1i64 : p.gradient;
+    c.color = is (p.gradient < 0i64) : raw premultiplied(p.color) : 0u32;
+    pass ((p.gradient >= 0i64) || ((p.color >> 24u32) != 0u32));
+};
+
+#[derive(Copy)]
+pub struct:QuadStyle = { Paint:fill; Corners:radii; Edges:border; uint32:border_color; };
+pub func:filled = QuadStyle(uint32:color) pure never fails { pass QuadStyle{ fill: raw plain(color), radii: SQUARE, border: NO_EDGES, border_color: 0u32 }; };
+
+// A rectangle, on whole pixels. The border is inside of it, and each side is at least one pixel wide.
+pub func:draw_quad = NIL(Scene->:s, BoxQ6:box, QuadStyle:q) never fails {
+    PixelBox:b = raw snapped(s, box);
+    if (!(raw shows(s, b))) { pass NIL; }
+    SceneCmd:c = EMPTY_CMD;
+    c.kind = SceneKind.Quad;
+    bool:seen = raw paint_into(s, q.fill, @c);
+    if ((q.border_color >> 24u32) != 0u32) {
+        c.border = Edges{ top: (raw line_px(q.border.top, s.scale_120)) << 6i64, right: (raw line_px(q.border.right, s.scale_120)) << 6i64, bottom: (raw line_px(q.border.bottom, s.scale_120)) << 6i64,
+                          left: (raw line_px(q.border.left, s.scale_120)) << 6i64 };
+        if ((c.border.top | c.border.right | c.border.bottom | c.border.left) != 0i64) { c.border_color = raw premultiplied(q.border_color); seen = true; }
+    }
+    if (!seen) { pass NIL; }
+    c.box = raw in_64ths(b);
+    c.radii = raw corners_px(s, q.radii);
+    c.bounds = b;
+    drop put_cmd(s, c);
+    pass NIL;
+};
+
+#[derive(Copy)]
+pub struct:ShadowStyle = { Corners:radii; int64:dx; int64:dy; int64:spread; int64:sigma; uint32:color; bool:inset; };       // sigma is half of what CSS calls the blur of a shadow
+
+// The shadow of a rectangle, or, with `inset`, the one that its edge throws into it.
+pub func:draw_shadow = NIL(Scene->:s, BoxQ6:box, ShadowStyle:q) never fails {
+    if ((q.color >> 24u32) == 0u32) { pass NIL; }
+    PixelBox:b = raw snapped(s, box);
+    if (raw is_nowhere(b)) { pass NIL; }
+    SceneCmd:c = EMPTY_CMD;
+    c.kind = SceneKind.Shadow;
+    c.box = raw in_64ths(b);
+    c.radii = raw corners_px(s, q.radii);
+    c.dx = raw length_px(s, q.dx);
+    c.dy = raw length_px(s, q.dy);
+    c.spread = raw length_px(s, q.spread);
+    c.sigma = raw between(raw length_px(s, q.sigma), 0i64, 16384i64);
+    c.color = raw premultiplied(q.color);
+    c.inset = q.inset;
+    c.bounds = b;
+    if (!q.inset) {
+        int64:more = (3i64 * c.sigma) + 64i64 + c.spread;
+        c.bounds = raw pixels_around(BoxQ6{ x0: c.box.x0 + c.dx - more, y0: c.box.y0 + c.dy - more, x1: c.box.x1 + c.dx + more, y1: c.box.y1 + c.dy + more });
+    }
+    if (!(raw shows(s, c.bounds))) { pass NIL; }
+    drop put_cmd(s, c);
+    pass NIL;
+};
+
+#[derive(Copy)]
+pub struct:TextStyle = {
+    uint32:color;
+    bool:stripes;               // for a flat screen with stripes. Where it wouldn't be right, as in a layer, it isn't done
+    bool:bold; bool:slanted;    // made up
+};
+// A glyph of a run: its origin, from that of the run, in logical units.
+#[derive(Copy)]
+pub struct:RunGlyph = { uint32:glyph; int64:x; int64:y; };
+
+// Glyphs of one font, a FontId, at one size. Their lines stand on whole pixels. `reach` is how far a glyph may go from its origin, in logical units: twice the size is enough for most fonts.
+pub func:draw_glyphs = NIL(Scene->:s, int64:font, int64:size, PointQ6:at, fixed RunGlyph[]:glyphs, int64:reach, TextStyle:q) never fails {
+    if ((glyphs.len == 0i64) || ((q.color >> 24u32) == 0u32) || (size <= 0i64) || (raw is_hidden(s))) { pass NIL; }
+    if (s.glyphs.count > MOST_GLYPHS - glyphs.len) { drop mistake(s, SceneFault.TooMuch); pass NIL; }
+    SceneCmd:c = EMPTY_CMD;
+    c.kind = SceneKind.Glyphs;
+    c.font = font;
+    c.size = raw between(raw length_px(s, size), 1i64, 262144i64);
+    c.color = q.color;
+    c.bold = q.bold;
+    c.slanted = q.slanted;
+    c.stripes = (q.stripes && (s.layers == 0i64) && ((s.paper >> 24u32) == 255u32));
+    c.from = s.glyphs.count;
+    c.count = glyphs.len;
+    int64:x0 = FARTHEST;
+    int64:y0 = FARTHEST;
+    int64:x1 = -FARTHEST;
+    int64:y1 = -FARTHEST;
+    uint64:k = KEY_START;
+    int64:i = 0i64;
+    while (i < glyphs.len) decreases (glyphs.len - i) {
+        int64:x = raw in_pixels((raw near_enough(at.x)) + (raw across(s, glyphs[i].x)), s.scale_120);
+        int64:y = (raw pixel_edge((raw near_enough(at.y)) + (raw down(s, glyphs[i].y)), s.scale_120)) << 6i64;
+        x0 = raw lower_of(x0, x);
+        y0 = raw lower_of(y0, y);
+        x1 = raw higher_of(x1, x);
+        y1 = raw higher_of(y1, y);
+        k = raw key_two(raw key_with(k, glyphs[i].glyph => uint64), x, y);
+        drop list_push(@s.glyphs, SceneGlyph{ glyph: glyphs[i].glyph, x: x =>! int32, y: y =>! int32 });
+        i = i + 1i64;
+    }
+    c.key = k;
+    int64:more = (raw higher_of(raw length_px(s, reach), 0i64)) + 128i64;
+    c.bounds = raw pixels_around(BoxQ6{ x0: x0 - more, y0: y0 - more, x1: x1 + more, y1: y1 + more });
+    if (!(raw shows(s, c.bounds))) { drop list_truncate(@s.glyphs, c.from); pass NIL; }
+    drop put_cmd(s, c);
+    pass NIL;
+};
+
+// --- Outlines
+
+func:keep_outline = int64(Scene->:s, fixed int32[]:outline) never fails {
+    int64:from = s.outlines.count;
+    if (from > MOST_WORDS - outline.len) { drop mistake(s, SceneFault.TooMuch); pass from; }
+    int64:i = 0i64;
+    while (i < outline.len) decreases (outline.len - i) { drop list_push(@s.outlines, outline[i]); i = i + 1i64; }
+    pass from;
+};
+// A matrix that brings something to logical units, on to pixels.
+func:to_pixels = Transform(Scene->:s, Transform:m) never fails {
+    int64:k = (ONE_Q32 / 120i64) * s.scale_120;
+    if (s.scale_120 == 120i64) { k = ONE_Q32; }
+    pass (raw affine_then(raw good_affine(m), Transform{ xx: k, yx: 0i64, xy: 0i64, yy: k, dx: ((s.origin.x * s.scale_120) << 10i64) / 120i64, dy: ((s.origin.y * s.scale_120) << 10i64) / 120i64 }));
+};
+
+// An outline filled with a paint. `m` brings its units to logical ones: IN_64THS for one that is given in 64ths of them, UNITS for whole ones.
+pub func:draw_shape = NIL(Scene->:s, fixed int32[]:outline, Transform:m, bool:even_odd, Paint:p) never fails { drop draw_shape_px(s, outline, raw to_pixels(s, m), even_odd, p); pass NIL; };
+// The same with a matrix that goes to pixels of the target.
+pub func:draw_shape_px = NIL(Scene->:s, fixed int32[]:outline, Transform:m, bool:even_odd, Paint:p) never fails {
+    if ((outline.len == 0i64) || (raw is_hidden(s))) { pass NIL; }
+    SceneCmd:c = EMPTY_CMD;
+    c.kind = SceneKind.Shape;
+    if (!(raw paint_into(s, p, @c))) { pass NIL; }
+    c.matrix = raw good_affine(m);
+    c.bounds = raw outline_bounds(outline, c.matrix);
+    if (!(raw shows(s, c.bounds))) { pass NIL; }
+    c.even_odd = even_odd;
+    c.outline = raw key_of_words(KEY_START, outline);
+    c.from = raw keep_outline(s, outline);
+    c.count = s.outlines.count - c.from;
+    if (c.count != outline.len) { pass NIL; }
+    drop put_cmd(s, c);
+    pass NIL;
+};
+
+#[derive(Copy)]
+pub enum:LineStyle = { Solid; Double; Dashed; Dotted; Wavy; };
+
+// A line under text or through it: whole pixels high, but for a wavy one. `y` is its upper edge.
+pub func:draw_text_line = NIL(Scene->:s, int64:x0, int64:x1, int64:y, int64:thick, LineStyle:style, uint32:color) never fails {
+    int64:h = raw line_px(thick, s.scale_120);
+    int64:from = raw pixel_edge(raw across(s, x0), s.scale_120);
+    int64:to = raw pixel_edge(raw across(s, x1), s.scale_120);
+    int64:top = raw pixel_edge(raw down(s, y), s.scale_120);
+    if ((h == 0i64) || (from >= to) || ((color >> 24u32) == 0u32) || (raw is_hidden(s))) { pass NIL; }
+    SceneCmd:c = EMPTY_CMD;
+    c.kind = SceneKind.Quad;
+    c.color = raw premultiplied(color);
+    if ((style == LineStyle.Solid) || (style == LineStyle.Double)) {
+        int64:n = is (style == LineStyle.Double) : 2i64 : 1i64;
+        while (n > 0i64) decreases n {
+            n = n - 1i64;
+            c.bounds = PixelBox{ x0: from, y0: top + (2i64 * (h * n)), x1: to, y1: top + (2i64 * (h * n)) + h };
+            c.box = raw in_64ths(c.bounds);
+            if (raw shows(s, c.bounds)) { drop put_cmd(s, c); }
+        }
+        pass NIL;
+    }
+    c.kind = SceneKind.Shape;
+    c.matrix = IN_64THS;
+    c.from = s.outlines.count;
+    pick (style) {
+        (LineStyle.Dashed) { drop dashes_outline(@s.outlines, from, to, top, h); },
+        (LineStyle.Dotted) { drop dots_outline(@s.outlines, from, to, top, h); },
+        (*) { drop wave_outline(@s.outlines, from, to, top, h); }
+    }
+    c.count = s.outlines.count - c.from;
+    c.bounds = raw outline_bounds(s.outlines[c.from...s.outlines.count], IN_64THS);
+    if ((c.count == 0i64) || (!(raw shows(s, c.bounds)))) { pass NIL; }
+    c.outline = raw key_of_words(KEY_START, s.outlines[c.from...s.outlines.count]);
+    drop put_cmd(s, c);
+    pass NIL;
+};
+
+// The colour of the last stop, for a gradient that has no size.
+pub func:plain_last = Paint(fixed SceneStop[]:stops) never fails { pass (is (stops.len == 0i64) : raw plain(0u32) : raw plain(stops[raw higher_of(stops.len - 1i64, 0i64)].color)); };
+
+// --- Gradients. `from_space` brings the gradient's own coordinates to logical ones: there a linear one goes from x = 0 to x = 1, and a radial one up to the unit circle
+
+pub func:add_gradient = Paint(Scene->:s, PaintKind:kind, PaintExtend:extend, fixed SceneStop[]:stops, Transform:from_space, int64:focal_x, int64:focal_r, bool:linear_light) never fails {
+    pass (raw add_gradient_px(s, kind, extend, stops, raw to_pixels(s, from_space), focal_x, focal_r, linear_light));
+};
+// The same with a matrix that goes to pixels of the target.
+pub func:add_gradient_px = Paint(Scene->:s, PaintKind:kind, PaintExtend:extend, fixed SceneStop[]:stops, Transform:from_space, int64:focal_x, int64:focal_r, bool:linear_light) never fails {
+    if ((stops.len == 0i64) || (s.gradients.count >= MOST_CMDS)) { drop mistake(s, SceneFault.BadNumber); pass (raw plain(0u32)); }
+    // One that has no size is filled with its last colour
+    AffineResult:back = raw affine_inverse(raw good_affine(from_space));
+    if (!back.ok) { pass (raw plain_last(stops)); }
+    uint64:k = raw key_and(KEY_START, raw number_of(linear_light));
+    int64:from = s.stops.count;
+    int64:i = 0i64;
+    while (i < stops.len) decreases (stops.len - i) {
+        SceneStop:t = stops[i];
+        t.offset = raw between(t.offset, is (i == 0i64) : 0i64 : s.stops[s.stops.count - 1i64].offset, 65536i64);
+        k = raw key_two(k, t.offset, t.color => int64);
+        drop list_push(@s.stops, t);
+        i = i + 1i64;
+    }
+    Transform:b = back.m;
+    drop list_push(@s.gradients, SceneGradient{ kind: kind, extend: extend, linear_light: linear_light, from: from, count: stops.len, xx: b.xx, yx: b.yx, dx: b.dx << 16i64, xy: b.xy, yy: b.yy, dy: b.dy << 16i64,
+                                                focal_x: raw between(focal_x, -4194304i64, 4194304i64), focal_r: raw between(focal_r, 0i64, 4194304i64), key: k });
+    pass Paint{ gradient: s.gradients.count - 1i64, color: 0u32 };
+};
+
+// --- Pictures
+
+#[derive(Copy)]
+pub struct:PictureStyle = {
+    // The part that is taken, in pixels of the picture with 16 fractional bits; all of it when both ends are 0
+    int64:source_x0; int64:source_y0; int64:source_x1; int64:source_y1;
+    Corners:radii;
+    int64:opacity;
+    bool:smooth;
+    bool:tinted; uint32:tint;
+};
+pub fixed PictureStyle:PLAIN_PICTURE = PictureStyle{ source_x0: 0i64, source_y0: 0i64, source_x1: 0i64, source_y1: 0i64, radii: SQUARE, opacity: 255i64, smooth: true, tinted: false, tint: 0u32 };
+
+func:put_picture = NIL(Scene->:s, SceneKind:kind, int64:thing, PixelBox:b, PictureStyle:q) never fails {
+    if ((!(raw shows(s, b))) || (q.opacity <= 0i64) || (thing == 0i64)) { pass NIL; }
+    SceneCmd:c = EMPTY_CMD;
+    c.kind = kind;
+    c.thing = thing;
+    c.box = raw in_64ths(b);
+    c.bounds = b;
+    c.radii = raw corners_px(s, q.radii);
+    c.opacity = raw lower_of(q.opacity, 255i64);
+    c.smooth = q.smooth;
+    c.tinted = q.tinted;
+    c.color = is (q.tinted) : raw premultiplied(q.tint) : 0u32;
+    c.source_x0 = raw between(q.source_x0, 0i64, 4294967296i64);
+    c.source_y0 = raw between(q.source_y0, 0i64, 4294967296i64);
+    c.source_x1 = raw between(q.source_x1, 0i64, 4294967296i64);
+    c.source_y1 = raw between(q.source_y1, 0i64, 4294967296i64);
+    drop put_cmd(s, c);
+    pass NIL;
+};
+// At a place in pixels of the target.
+pub func:put_picture_px = NIL(Scene->:s, PictureId:picture, PixelBox:b, PictureStyle:q) never fails { drop put_picture(s, SceneKind.Picture, picture.id, raw common_box(b, EVERYWHERE), q); pass NIL; };
+pub func:draw_picture = NIL(Scene->:s, PictureId:picture, BoxQ6:box, PictureStyle:q) never fails { drop put_picture(s, SceneKind.Picture, picture.id, raw snapped(s, box), q); pass NIL; };
+pub func:draw_stream = NIL(Scene->:s, StreamId:stream, BoxQ6:box, PictureStyle:q) never fails { drop put_picture(s, SceneKind.Stream, stream.id, raw snapped(s, box), q); pass NIL; };
+
+// A picture whose corners keep their size, and whose edges grow in one direction only. `width`, `height` and `cut` are pixels of the picture, and `edge` is how wide its edges are drawn.
+pub func:draw_nine = NIL(Scene->:s, PictureId:picture, int64:width, int64:height, Edges:cut, BoxQ6:box, Edges:edge, PictureStyle:q) never fails {
+    PixelBox:b = raw snapped(s, box);
+    if (raw is_nowhere(b)) { pass NIL; }
+    // Edges that don't fit are made smaller together
+    int64:left = raw line_px(edge.left, s.scale_120);
+    int64:right = raw line_px(edge.right, s.scale_120);
+    int64:top = raw line_px(edge.top, s.scale_120);
+    int64:bottom = raw line_px(edge.bottom, s.scale_120);
+    int64:w = b.x1 - b.x0;
+    int64:h = b.y1 - b.y0;
+    if (left + right > w) { left = (left * w) / (left + right); right = w - left; }
+    if (top + bottom > h) { top = (top * h) / (top + bottom); bottom = h - top; }
+    int64[4]:x = [b.x0, b.x0 + left, b.x1 - right, b.x1];
+    int64[4]:y = [b.y0, b.y0 + top, b.y1 - bottom, b.y1];
+    int64:pw = raw between(width, 0i64, 65536i64);
+    int64:ph = raw between(height, 0i64, 65536i64);
+    int64[4]:u = [0i64, raw between(cut.left, 0i64, pw), pw - (raw between(cut.right, 0i64, pw)), pw];
+    int64[4]:v = [0i64, raw between(cut.top, 0i64, ph), ph - (raw between(cut.bottom, 0i64, ph)), ph];
+    int64:k = 0i64;
+    while (k < 9i64) decreases (9i64 - k) {
+        int64:i = k % 3i64;
+        int64:j = k / 3i64;
+        PictureStyle:one = q;
+        one.source_x0 = u[i] << 16i64;
+        one.source_x1 = u[i + 1i64] << 16i64;
+        one.source_y0 = v[j] << 16i64;
+        one.source_y1 = v[j + 1i64] << 16i64;
+        one.radii = SQUARE;
+        if ((u[i] < u[i + 1i64]) && (v[j] < v[j + 1i64])) { drop put_picture(s, SceneKind.Picture, picture.id, PixelBox{ x0: x[i], y0: y[j], x1: x[i + 1i64], y1: y[j + 1i64] }, one); }
+        k = k + 1i64;
+    }
+    pass NIL;
+};
+
+// --- Widgets with a shader of their own
+
+// `params` are the bytes of the struct that the shader declares. `fallback` is drawn wherever the shader can't be: a picture of the size of the box in pixels, which its CPU kernel fills.
+pub func:draw_widget = NIL(Scene->:s, ShaderId:shader, BoxQ6:box, fixed uint8[]:params, int64:time_us, PictureId:fallback) never fails {
+    PixelBox:b = raw snapped(s, box);
+    if ((!(raw shows(s, b))) || (params.len > 4096i64)) { pass NIL; }
+    SceneCmd:c = EMPTY_CMD;
+    c.kind = SceneKind.Widget;
+    c.thing = shader.id;
+    c.fallback = fallback.id;
+    c.box = raw in_64ths(b);
+    c.bounds = b;
+    c.time_us = time_us;
+    c.from = s.params.count;
+    c.count = params.len;
+    c.key = raw key_of_bytes(KEY_START, params);
+    int64:i = 0i64;
+    while (i < params.len) decreases (params.len - i) { drop list_push(@s.params, params[i]); i = i + 1i64; }
+    drop put_cmd(s, c);
+    pass NIL;
+};

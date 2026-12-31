@@ -1,0 +1,268 @@
+mod:slug_packer;
+
+// Outlines of glyphs in the two pages that npkrender-gpu draws them from (its src/contracts/slug_blob.npk describes them), for text that grows or turns: it is sharp at every size, and nothing has to be
+// made anew for the next one. Both only grow, and what a glyph has stays where it is, until they are too large and begin again.
+use "../contracts/geometry.npk".*;
+use "../contracts/scene.npk".{OUT_MOVE, OUT_LINE, OUT_QUAD, OUT_CUBIC, OUT_CLOSE};
+use "../scene/outline_words.npk".*;
+use "../assets/keys.npk".*;
+
+// Where a glyph is. Its points are those of its outline, which are 64ths of a font unit, divided by 2^shift. `there` is false for one without an outline.
+#[derive(Copy)]
+pub struct:SlugSpot = { bool:there; int64:shift; int64:x0; int64:y0; int64:x1; int64:y1; int64:curves_at; int64:bands_at; int64:bands_x; int64:bands_y; };
+fixed SlugSpot:NO_GLYPH = SlugSpot{ there: false, shift: 0i64, x0: 0i64, y0: 0i64, x1: 0i64, y1: 0i64, curves_at: 0i64, bands_at: 0i64, bands_x: 1i64, bands_y: 1i64 };
+
+#[derive(Copy)]
+struct:SlugEntry = { bool:taken; uint64:a; uint64:b; SlugSpot:spot; };
+#[derive(Copy)]
+struct:SlugCurve = { int64:at; int64:x1; int64:y1; int64:x2; int64:y2; int64:x3; int64:y3; int64:far; };
+
+pub struct:SlugPages = {
+    List<uint32>:curves;            // two words for each texel: x and y of two points, 16 bits each
+    List<uint32>:bands;             // one for each: how many, and where
+    int64:turn;                     // another number when they have begun again
+    List<SlugEntry>:table; int64:count;
+    // While one is packed
+    List<SlugCurve>:own; List<SlugCurve>:here; List<uint32>:lists; List<int32>:quads;
+};
+pub fixed int64:SLUG_ROW = 4096i64;         // texels of a row of both pages
+pub fixed int64:SLUG_ROWS = 1024i64;        // and how many rows they have at most
+fixed int64:MOST_BANDS = 16i64;
+fixed int64:MOST_HERE = 1024i64;            // curves in one band
+
+pub func:slug_pages = SlugPages() never fails {
+    SlugPages:p = SlugPages{ curves: raw list_init::<uint32>(1024i64), bands: raw list_init::<uint32>(1024i64), turn: 1i64, table: raw list_init::<SlugEntry>(256i64), count: 0i64,
+                             own: raw list_init::<SlugCurve>(64i64), here: raw list_init::<SlugCurve>(64i64), lists: raw list_init::<uint32>(64i64), quads: raw list_init::<int32>(64i64) };
+    drop make_table(@p, 256i64);
+    pass p;
+};
+func:make_table = NIL(SlugPages->:p, int64:size) never fails {
+    drop list_clear(@p.table);
+    while (p.table.count < size) decreases (size - p.table.count) { drop list_push(@p.table, SlugEntry{ taken: false, a: 0u64, b: 0u64, spot: NO_GLYPH }); }
+    p.count = 0i64;
+    pass NIL;
+};
+// To be called before a frame: afterwards there is room for a frame's glyphs.
+pub func:slug_make_room = NIL(SlugPages->:p) never fails {
+    if ((p.curves.count / 2i64 < (SLUG_ROW * SLUG_ROWS) / 2i64) && (p.bands.count < (SLUG_ROW * SLUG_ROWS) / 2i64)) { pass NIL; }
+    drop list_clear(@p.curves);
+    drop list_clear(@p.bands);
+    p.turn = p.turn + 1i64;
+    drop make_table(p, 256i64);
+    pass NIL;
+};
+func:place_in = int64(SlugPages->:p, uint64:a, uint64:b) never fails {
+    int64:most = p.table.count - 1i64;
+    int64:i = ((a ^ (b >> 7u64)) & (most =>! uint64)) =>! int64;
+    while (p.table[i].taken) unbounded {
+        if ((p.table[i].a == a) && (p.table[i].b == b)) { break; }
+        i = (i + 1i64) & most;
+    }
+    pass i;
+};
+#[derive(Copy)]
+pub struct:FoundSlug = { bool:known; SlugSpot:spot; };
+pub func:find_slug = FoundSlug(SlugPages->:p, uint64:a, uint64:b) never fails { int64:i = raw place_in(p, a, b); pass FoundSlug{ known: p.table[i].taken, spot: p.table[i].spot }; };
+func:keep = NIL(SlugPages->:p, uint64:a, uint64:b, SlugSpot:s) never fails {
+    if (2i64 * (p.count + 1i64) > p.table.count) {
+        List<SlugEntry>:entries = raw list_init::<SlugEntry>(p.table.count);
+        int64:i = 0i64;
+        while (i < p.table.count) decreases (p.table.count - i) { if (p.table[i].taken) { drop list_push(@entries, p.table[i]); } i = i + 1i64; }
+        drop make_table(p, 2i64 * p.table.count);
+        i = 0i64;
+        while (i < entries.count) decreases (entries.count - i) { int64:k = raw place_in(p, entries[i].a, entries[i].b); p.table[k] = entries[i]; p.count = p.count + 1i64; i = i + 1i64; }
+    }
+    int64:k = raw place_in(p, a, b);
+    p.table[k] = SlugEntry{ taken: true, a: a, b: b, spot: s };
+    p.count = p.count + 1i64;
+    pass NIL;
+};
+
+// --- Only lines and curves of the second degree, of closed contours
+
+func:size_of = int64(int64:v) pure never fails { pass is (v < 0i64) : -v : v; };
+// A curve of the third degree as a few of the second, none farther from it than an eighth of a font unit.
+func:put_as_quads = NIL(List<int32>->:o, int64:x0, int64:y0, int64:x1, int64:y1, int64:x2, int64:y2, int64:x3, int64:y3) never fails {
+    int64:bend = raw higher_of(raw size_of(x3 - (3i64 * x2) + (3i64 * x1) - x0), raw size_of(y3 - (3i64 * y2) + (3i64 * y1) - y0));
+    int64:n = 1i64;
+    while ((n < 16i64) && (118i64 * (n * (n * n)) < bend)) decreases (16i64 - n) { n = n + 1i64; }
+    int64:i = 0i64;
+    int64:px = x0;
+    int64:py = y0;
+    // Three times the direction at the beginning of each piece, times n n
+    int64:ux = 3i64 * (x1 - x0) * (n * n);
+    int64:uy = 3i64 * (y1 - y0) * (n * n);
+    while (i < n) decreases (n - i) {
+        i = i + 1i64;
+        int64:r = n - i;
+        int64:cube = n * (n * n);
+        int64:qx = raw rounded((r * r * r * x0) + (3i64 * r * r * i * x1) + (3i64 * r * i * i * x2) + (i * i * i * x3), cube);
+        int64:qy = raw rounded((r * r * r * y0) + (3i64 * r * r * i * y1) + (3i64 * r * i * i * y2) + (i * i * i * y3), cube);
+        int64:wx = 3i64 * ((r * r * (x1 - x0)) + (2i64 * r * i * (x2 - x1)) + (i * i * (x3 - x2)));
+        int64:wy = 3i64 * ((r * r * (y1 - y0)) + (2i64 * r * i * (y2 - y1)) + (i * i * (y3 - y2)));
+        drop put_quad(o, raw rounded((2i64 * cube * (px + qx)) + (ux - wx), 4i64 * cube), raw rounded((2i64 * cube * (py + qy)) + (uy - wy), 4i64 * cube), qx, qy);
+        px = qx;
+        py = qy;
+        ux = wx;
+        uy = wy;
+    }
+    pass NIL;
+};
+func:rounded = int64(int64:a, int64:b) pure never fails { pass is (a < 0i64) : -((-a + (b / 2i64)) / b) : (a + (b / 2i64)) / b; };
+
+func:only_quads = NIL(SlugPages->:p, fixed int32[]:o) never fails {
+    drop list_clear(@p.quads);
+    int64:x = 0i64;
+    int64:y = 0i64;
+    int64:i = 0i64;
+    while (i < o.len) decreases (o.len - i) {
+        int32:c = o[i];
+        int64:n = is (c == OUT_CUBIC) : 7i64 : (is (c == OUT_QUAD) : 5i64 : (is (c == OUT_CLOSE) : 1i64 : 3i64));
+        if (i + n > o.len) { break; }
+        if (c == OUT_CUBIC) { drop put_as_quads(@p.quads, x, y, o[i + 1i64] => int64, o[i + 2i64] => int64, o[i + 3i64] => int64, o[i + 4i64] => int64, o[i + 5i64] => int64, o[i + 6i64] => int64); }
+        else { int64:k = 0i64; while (k < n) decreases (n - k) { drop list_push(@p.quads, o[i + k]); k = k + 1i64; } }
+        if (n > 1i64) { x = o[i + n - 2i64] => int64; y = o[i + n - 1i64] => int64; }
+        i = i + n;
+    }
+    pass NIL;
+};
+
+// --- Packing
+
+func:texel = NIL(SlugPages->:p, int64:x1, int64:y1, int64:x2, int64:y2) never fails {
+    drop list_push(@p.curves, ((x1 & 65535i64) | ((y1 & 65535i64) << 16i64)) =>! uint32);
+    drop list_push(@p.curves, ((x2 & 65535i64) | ((y2 & 65535i64) << 16i64)) =>! uint32);
+    pass NIL;
+};
+// A curve from where the last one ended. A line is one whose second point is its first.
+func:put_curve = NIL(SlugPages->:p, int64:from, int64:x1, int64:y1, int64:x2, int64:y2, int64:x3, int64:y3) never fails {
+    if ((x1 == x3) && (y1 == y3) && (x1 == x2) && (y1 == y2)) { pass NIL; }
+    drop list_push(@p.own, SlugCurve{ at: (p.curves.count / 2i64) - from, x1: x1, y1: y1, x2: x2, y2: y2, x3: x3, y3: y3, far: 0i64 });
+    drop texel(p, x1, y1, x2, y2);
+    pass NIL;
+};
+func:lowest = int64(int64:a, int64:b, int64:c) pure never fails { pass (raw lower_of(a, raw lower_of(b, c))); };
+func:highest = int64(int64:a, int64:b, int64:c) pure never fails { pass (raw higher_of(a, raw higher_of(b, c))); };
+
+// The curves that reach into a band from `low` to `high`, those first that reach farthest in the other direction.
+func:gather_band = NIL(SlugPages->:p, bool:lying, int64:low, int64:high) never fails {
+    drop list_clear(@p.here);
+    int64:i = 0i64;
+    while ((i < p.own.count) && (p.here.count < MOST_HERE)) decreases (p.own.count - i) {
+        SlugCurve:c = p.own[i];
+        i = i + 1i64;
+        int64:a = is (lying) : raw lowest(c.y1, c.y2, c.y3) : raw lowest(c.x1, c.x2, c.x3);
+        int64:b = is (lying) : raw highest(c.y1, c.y2, c.y3) : raw highest(c.x1, c.x2, c.x3);
+        if ((a == b) || (b < low) || (a > high)) { continue; }
+        c.far = is (lying) : raw highest(c.x1, c.x2, c.x3) : raw highest(c.y1, c.y2, c.y3);
+        int64:at = p.here.count;
+        drop list_push(@p.here, c);
+        while (at > 0i64) decreases at {
+            if (p.here[at - 1i64].far >= c.far) { break; }
+            p.here[at] = p.here[at - 1i64];
+            at = at - 1i64;
+        }
+        p.here[at] = c;
+    }
+    pass NIL;
+};
+
+// Packs an outline with coordinates in 64ths of a unit, and remembers it by two numbers. `there` is false in what it gives when there is none, or no room for it.
+pub func:pack_slug = SlugSpot(SlugPages->:p, uint64:a, uint64:b, fixed int32[]:outline) never fails {
+    drop only_quads(p, outline);
+    drop list_clear(@p.own);
+    // As many bits as there is room for in 16
+    int64:most = 0i64;
+    int64:i = 0i64;
+    while (i < p.quads.count) decreases (p.quads.count - i) {
+        int32:c = p.quads[i];
+        int64:n = is (c == OUT_QUAD) : 5i64 : (is (c == OUT_CLOSE) : 1i64 : 3i64);
+        int64:k = 1i64;
+        while ((k < n) && (i + k < p.quads.count)) decreases (n - k) { most = raw higher_of(most, raw size_of(p.quads[i + k] => int64)); k = k + 1i64; }
+        i = i + n;
+    }
+    int64:shift = 0i64;
+    while ((most >> shift) > 32000i64) decreases (64i64 - shift) { shift = shift + 1i64; }
+    int64:from = p.curves.count / 2i64;
+    int64:room = (SLUG_ROW * SLUG_ROWS) - from - p.quads.count;
+    if ((most == 0i64) || (room < 0i64)) { if (most == 0i64) { drop keep(p, a, b, NO_GLYPH); } pass NO_GLYPH; }
+    int64:x = 0i64;
+    int64:y = 0i64;
+    int64:sx = 0i64;
+    int64:sy = 0i64;
+    bool:begun = false;
+    i = 0i64;
+    while (i < p.quads.count) decreases (p.quads.count - i) {
+        int32:c = p.quads[i];
+        if (((c == OUT_MOVE) || (c == OUT_CLOSE)) && begun) {
+            drop put_curve(p, from, x, y, x, y, sx, sy);
+            drop texel(p, sx, sy, 0i64, 0i64);
+            begun = false;
+            x = sx;
+            y = sy;
+        }
+        if (c == OUT_CLOSE) { i = i + 1i64; continue; }
+        if (c == OUT_QUAD) {
+            if (i + 5i64 > p.quads.count) { break; }
+            int64:mx = (p.quads[i + 1i64] => int64) >> shift;
+            int64:my = (p.quads[i + 2i64] => int64) >> shift;
+            int64:tx = (p.quads[i + 3i64] => int64) >> shift;
+            int64:ty = (p.quads[i + 4i64] => int64) >> shift;
+            drop put_curve(p, from, x, y, mx, my, tx, ty);
+            begun = true;
+            x = tx;
+            y = ty;
+            i = i + 5i64;
+            continue;
+        }
+        if (i + 3i64 > p.quads.count) { break; }
+        int64:tx = (p.quads[i + 1i64] => int64) >> shift;
+        int64:ty = (p.quads[i + 2i64] => int64) >> shift;
+        if (c == OUT_MOVE) { sx = tx; sy = ty; } else { drop put_curve(p, from, x, y, x, y, tx, ty); begun = true; }
+        x = tx;
+        y = ty;
+        i = i + 3i64;
+    }
+    if (begun) { drop put_curve(p, from, x, y, x, y, sx, sy); drop texel(p, sx, sy, 0i64, 0i64); }
+    if (p.own.count == 0i64) { drop keep(p, a, b, NO_GLYPH); pass NO_GLYPH; }
+
+    SlugSpot:s = SlugSpot{ there: true, shift: shift, x0: 32767i64, y0: 32767i64, x1: -32768i64, y1: -32768i64, curves_at: from, bands_at: p.bands.count, bands_x: 1i64, bands_y: 1i64 };
+    i = 0i64;
+    while (i < p.own.count) decreases (p.own.count - i) {
+        SlugCurve:c = p.own[i];
+        s.x0 = raw lower_of(s.x0, raw lowest(c.x1, c.x2, c.x3));
+        s.y0 = raw lower_of(s.y0, raw lowest(c.y1, c.y2, c.y3));
+        s.x1 = raw higher_of(s.x1, raw highest(c.x1, c.x2, c.x3));
+        s.y1 = raw higher_of(s.y1, raw highest(c.y1, c.y2, c.y3));
+        i = i + 1i64;
+    }
+    int64:bands = raw between(p.own.count / 3i64, 1i64, MOST_BANDS);
+    s.bands_x = bands;
+    s.bands_y = bands;
+    drop list_clear(@p.lists);
+    int64:heads = 2i64 * bands;
+    i = 0i64;
+    while (i < heads) decreases (heads - i) {
+        bool:lying = (i < bands);
+        int64:k = is (lying) : i : i - bands;
+        int64:low = is (lying) : s.y0 : s.x0;
+        int64:size = is (lying) : s.y1 - s.y0 : s.x1 - s.x0;
+        // Rounded outwards: what lies on the edge of a band is in both
+        drop gather_band(p, lying, low + ((size * k) / bands) - 1i64, low + ((size * (k + 1i64)) / bands) + 1i64);
+        drop list_push(@p.bands, ((p.here.count & 65535i64) | ((heads + p.lists.count) << 16i64)) =>! uint32);
+        int64:j = 0i64;
+        while (j < p.here.count) decreases (p.here.count - j) { drop list_push(@p.lists, (p.here[j].at & 65535i64) =>! uint32); j = j + 1i64; }
+        i = i + 1i64;
+    }
+    bool:fits = ((heads + p.lists.count <= 65535i64) && ((p.curves.count / 2i64) - from <= 65535i64) && (p.bands.count + p.lists.count <= SLUG_ROW * SLUG_ROWS));
+    if (!fits) {
+        drop list_truncate(@p.bands, s.bands_at);
+        drop list_truncate(@p.curves, 2i64 * from);
+        drop keep(p, a, b, NO_GLYPH);
+        pass NO_GLYPH;
+    }
+    i = 0i64;
+    while (i < p.lists.count) decreases (p.lists.count - i) { drop list_push(@p.bands, p.lists[i]); i = i + 1i64; }
+    drop keep(p, a, b, s);
+    pass s;
+};

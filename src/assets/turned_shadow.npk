@@ -1,0 +1,66 @@
+mod:turned_shadow;
+
+// The shadow of something that turns, for a renderer that has only upright ones: drawn once, upright, and turned like a picture then.
+use "../contracts/geometry.npk".*;
+use "../contracts/scene.npk".*;
+use "../scene/frame_view.npk".*;
+use "../scene/scene_builder.npk".{begin_scene};
+use "./atlas.npk".*;
+use "./small_canvas.npk".*;
+use "./spot_table.npk".*;
+use "./shape_cache.npk".{PlacedSpot, NOT_SEEN};
+
+pub struct:TurnedShadows = { SpotTable:table; Scene:scene; buffer:pixels; };
+pub func:turned_shadows = TurnedShadows(move Scene:empty) never fails { pass TurnedShadows{ table: raw spot_table(16i64), scene: move(empty), pixels: buffer_new(0i64) }; };
+fixed int64:LARGEST_SHADOW = 2048i64;           // pixels in both directions: there is none for what is larger
+
+func:upright_shadow = AtlasSpot(TurnedShadows->:t, SmallCanvas->:canvas, Atlas->:a, SceneCmd->:c) never fails {
+    int64:w = c.bounds.x1 - c.bounds.x0;
+    int64:h = c.bounds.y1 - c.bounds.y0;
+    int64:x = c.bounds.x0 << 6i64;
+    int64:y = c.bounds.y0 << 6i64;
+    if ((w > LARGEST_SHADOW) || (h > LARGEST_SHADOW)) { pass NO_SPOT; }
+    SpotKey:k = raw with_number(raw with_number(raw with_number(raw with_number(EMPTY_KEY, c.box.x0 - x), c.box.y0 - y), c.box.x1 - x), c.box.y1 - y);
+    k = raw with_number(raw with_number(raw with_number(raw with_number(k, c.radii.top_left), c.radii.top_right), c.radii.bottom_right), c.radii.bottom_left);
+    k = raw with_number(raw with_number(raw with_number(raw with_number(raw with_number(k, c.dx), c.dy), c.spread), c.sigma), is (c.inset) : 1i64 : 0i64);
+    FoundSpot:f = raw find_spot(@t.table, a, k);
+    if (f.known) { pass f.spot; }
+    drop begin_scene(@t.scene, w, h, 120i64, 0u32);
+    SceneCmd:q = <-c;
+    q.slot = 0i64;
+    q.clip = 0i64;
+    q.color = 4294967295u32;
+    q.box = BoxQ6{ x0: c.box.x0 - x, y0: c.box.y0 - y, x1: c.box.x1 - x, y1: c.box.y1 - y };
+    q.bounds = PixelBox{ x0: 0i64, y0: 0i64, x1: w, y1: h };
+    drop list_push(@t.scene.cmds, q);
+    if (!(raw draw_small(canvas, @t.scene))) { pass NO_SPOT; }
+    AtlasSpot:s = raw atlas_place(a, AtlasFormat.Cover, w, h);
+    if (s.page < 0i64) { pass NO_SPOT; }
+    if (t.pixels.len < w * h) { t.pixels = buffer_new(2i64 * (w * h)); }
+    int64:i = 0i64;
+    while (i < w * h) decreases ((w * h) - i) { t.pixels[i] = (canvas.pixels[i] >> 24u32) =>! uint8; i = i + 1i64; }
+    discard(raw atlas_write(a, s, t.pixels[0i64...(w * h)], w));
+    drop keep_spot(@t.table, a, k, s, 0i64, 0i64);
+    pass s;
+};
+
+// The pixels of `seen` that the shadow touches after the matrix `m`.
+pub func:find_turned_shadow = PlacedSpot(TurnedShadows->:t, SmallCanvas->:canvas, Atlas->:a, SceneCmd->:c, Transform:m, PixelBox:seen) never fails {
+    AffineResult:back = raw affine_inverse(m);
+    PixelBox:b = raw common_box(raw affine_bounds(m, c.bounds), seen);
+    if ((!back.ok) || (raw is_nowhere(b))) { pass NOT_SEEN; }
+    AtlasSpot:from = raw upright_shadow(t, canvas, a, c);
+    if (from.page < 0i64) { pass NOT_SEEN; }
+    int64:n = (b.x1 - b.x0) * (b.y1 - b.y0);
+    AtlasSpot:s = raw atlas_place(a, AtlasFormat.Cover, b.x1 - b.x0, b.y1 - b.y0);
+    if (s.page < 0i64) { pass NOT_SEEN; }
+    if (t.pixels.len < 4i64 * n) { t.pixels = buffer_new(8i64 * n); }
+    Transform:to = back.m;
+    to.dx = to.dx - (c.bounds.x0 << 16i64);
+    to.dy = to.dy - (c.bounds.y0 << 16i64);
+    if (!(raw turn_spot(a, from, to, true, false, b, t.pixels[0i64...(4i64 * n)]))) { pass NOT_SEEN; }
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { t.pixels[i] = t.pixels[4i64 * i]; i = i + 1i64; }
+    discard(raw atlas_write(a, s, t.pixels[0i64...n], s.w));
+    pass PlacedSpot{ seen: true, spot: s, x: b.x0, y: b.y0 };
+};

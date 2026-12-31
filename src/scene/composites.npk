@@ -1,0 +1,99 @@
+mod:composites;
+
+// The ways of putting a layer onto what is before it that scenes don't have themselves: those of Porter and Duff, which fonts use. They are made of masks: "in" leaves of one what the other covers, and
+// "out" what it doesn't cover; where both leave something, the parts are added.
+use "../contracts/geometry.npk".*;
+use "../contracts/scene.npk".*;
+use "../assets/keys.npk".*;
+
+#[derive(Copy)]
+pub enum:Mix = { Nothing; Source; Backdrop; Under; SourceIn; BackdropIn; SourceOut; BackdropOut; SourceAtop; BackdropAtop; Either; };
+
+pub struct:Mixer = { List<SceneCmd>:source; List<SceneCmd>:backdrop; };
+pub func:new_mixer = Mixer() never fails { pass Mixer{ source: raw list_init::<SceneCmd>(8i64), backdrop: raw list_init::<SceneCmd>(8i64) }; };
+pub fixed int64:MOST_MIXED = 65536i64;          // commands: each step may double them
+
+func:group_cmd = SceneCmd(SceneCmd->:like, SceneKind:kind, Blend:blend, bool:luminance) never fails {
+    SceneCmd:c = EMPTY_CMD;
+    c.kind = kind;
+    c.node = like.node;
+    c.slot = like.slot;
+    c.clip = like.clip;
+    c.bounds = EVERYWHERE;
+    c.blend = blend;
+    c.luminance = luminance;
+    c.key = raw key_two(KEY_START, kind =>! int64, ((blend =>! int64) << 1i64) | (is (luminance) : 1i64 : 0i64));
+    pass c;
+};
+func:put_all = NIL(Scene->:s, List<SceneCmd>->:l) never fails { int64:i = 0i64; while (i < (<-l).count) decreases ((<-l).count - i) { drop list_push(@s.cmds, (<-l)[i]); i = i + 1i64; } pass NIL; };
+func:put_pop = NIL(Scene->:s, SceneCmd->:like) never fails { SceneCmd:c = EMPTY_CMD; c.slot = like.slot; c.clip = like.clip; drop list_push(@s.cmds, c); pass NIL; };
+// All of the target in one colour.
+func:put_flood = NIL(Scene->:s, SceneCmd->:like, uint32:color) never fails {
+    SceneCmd:c = EMPTY_CMD;
+    c.kind = SceneKind.Quad;
+    c.node = like.node;
+    c.slot = like.slot;
+    c.clip = like.clip;
+    c.bounds = PixelBox{ x0: 0i64, y0: 0i64, x1: s.width, y1: s.height };
+    c.box = raw in_64ths(c.bounds);
+    c.color = color;
+    c.key = raw key_two(KEY_START, 3i64, color => int64);
+    drop list_push(@s.cmds, c);
+    pass NIL;
+};
+// `what`, as far as `by` covers it, or, with `out`, as far as it doesn't.
+func:put_part = NIL(Scene->:s, SceneCmd->:like, List<SceneCmd>->:what, List<SceneCmd>->:by, bool:out, Blend:blend) never fails {
+    drop list_push(@s.cmds, raw group_cmd(like, SceneKind.Layer, blend, false));
+    drop put_all(s, what);
+    drop list_push(@s.cmds, raw group_cmd(like, SceneKind.Mask, Blend.Over, out));
+    if (out) {
+        // White, with black over it as far as `by` covers it: that is how much of it is left
+        drop put_flood(s, like, 4294967295u32);
+        drop list_push(@s.cmds, raw group_cmd(like, SceneKind.Layer, Blend.Over, false));
+        drop put_flood(s, like, 4278190080u32);
+        drop list_push(@s.cmds, raw group_cmd(like, SceneKind.Mask, Blend.Over, false));
+        drop put_all(s, by);
+        drop put_pop(s, like);
+        drop put_pop(s, like);
+    }
+    else { drop put_all(s, by); }
+    drop put_pop(s, like);
+    drop put_pop(s, like);
+    pass NIL;
+};
+
+// The layer that begins with the command `at` has just been closed. It is mixed with all that comes after the command `from`, which is before it. False when that would become too large.
+pub func:mix_last_layer = bool(Scene->:s, Mixer->:x, int64:from, int64:at, Mix:how) never fails {
+    int64:n = s.cmds.count;
+    if ((from < -1i64) || (at <= from) || (at + 1i64 >= n) || (n - from > MOST_MIXED)) { pass false; }
+    SceneCmd:like = s.cmds[at];
+    drop list_clear(@x.source);
+    drop list_clear(@x.backdrop);
+    int64:i = from + 1i64;
+    while (i < at) decreases (at - i) { drop list_push(@x.backdrop, s.cmds[i]); i = i + 1i64; }
+    i = at + 1i64;
+    while (i < n - 1i64) decreases (n - i) { drop list_push(@x.source, s.cmds[i]); i = i + 1i64; }
+    drop list_truncate(@s.cmds, from + 1i64);
+    pick (how) {
+        (Mix.Nothing) { },
+        (Mix.Source) { drop put_all(s, @x.source); },
+        (Mix.Backdrop) { drop put_all(s, @x.backdrop); },
+        (Mix.Under) {
+            // Each in a layer: what is in it may be mixed with what is before it
+            drop list_push(@s.cmds, raw group_cmd(@like, SceneKind.Layer, Blend.Over, false));
+            drop put_all(s, @x.source);
+            drop put_pop(s, @like);
+            drop list_push(@s.cmds, raw group_cmd(@like, SceneKind.Layer, Blend.Over, false));
+            drop put_all(s, @x.backdrop);
+            drop put_pop(s, @like);
+        },
+        (Mix.SourceIn) { drop put_part(s, @like, @x.source, @x.backdrop, false, Blend.Over); },
+        (Mix.BackdropIn) { drop put_part(s, @like, @x.backdrop, @x.source, false, Blend.Over); },
+        (Mix.SourceOut) { drop put_part(s, @like, @x.source, @x.backdrop, true, Blend.Over); },
+        (Mix.BackdropOut) { drop put_part(s, @like, @x.backdrop, @x.source, true, Blend.Over); },
+        (Mix.SourceAtop) { drop put_part(s, @like, @x.backdrop, @x.source, true, Blend.Over); drop put_part(s, @like, @x.source, @x.backdrop, false, Blend.Plus); },
+        (Mix.BackdropAtop) { drop put_part(s, @like, @x.source, @x.backdrop, true, Blend.Over); drop put_part(s, @like, @x.backdrop, @x.source, false, Blend.Plus); },
+        (Mix.Either) { drop put_part(s, @like, @x.source, @x.backdrop, true, Blend.Over); drop put_part(s, @like, @x.backdrop, @x.source, true, Blend.Plus); }
+    }
+    pass true;
+};

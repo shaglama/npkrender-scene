@@ -1,0 +1,176 @@
+mod:svg_scene;
+
+// A drawing that npksvg has compiled, put into a scene at any size and in the colours of any theme.
+use "../contracts/geometry.npk".*;
+use "../contracts/scene.npk".*;
+use "./gradient_shapes.npk".*;
+use "./outline_words.npk".*;
+use "./scene_builder.npk".*;
+use "../../../npksvg/src/contracts/compiled_ir.npk".{SvgGradientDef, SvgStop, SvgSpread, SvgPaintKind, SvgImage, Section, CMD_MOVE, CMD_LINE, CMD_QUAD, CMD_CLOSE, section_from, svg_gradient, svg_stop, svg_image};
+use "../../../npksvg/src/contracts/svg_types.npk".{SvgError};
+use "../../../npksvg/src/lower/scene_emitter.npk".{SvgRecord, SvgRecordKind, SvgViewport, SvgEmitted, SvgRows, ThemeSlotPalette, SVG_ALL_CAPS, emit_svg, svg_rows};
+
+pub struct:SvgPlayer = { SvgRows:rows; List<int32>:words; List<SceneStop>:stops; };
+pub func:svg_player = SvgPlayer() never fails { pass SvgPlayer{ rows: raw svg_rows(), words: raw list_init::<int32>(256i64), stops: raw list_init::<SceneStop>(4i64) }; };
+
+func:blend_from = Blend(int64:k) pure never fails {
+    pick (k) {
+        (1i64) { pass Blend.Multiply; }, (2i64) { pass Blend.Screen; }, (3i64) { pass Blend.Overlay; }, (4i64) { pass Blend.Darken; }, (5i64) { pass Blend.Lighten; }, (6i64) { pass Blend.ColorDodge; },
+        (7i64) { pass Blend.ColorBurn; }, (8i64) { pass Blend.HardLight; }, (9i64) { pass Blend.SoftLight; }, (10i64) { pass Blend.Difference; }, (11i64) { pass Blend.Exclusion; }, (12i64) { pass Blend.Hue; },
+        (13i64) { pass Blend.Saturation; }, (14i64) { pass Blend.Color; }, (15i64) { pass Blend.Luminosity; }, (16i64) { pass Blend.Plus; }, (*) { pass Blend.Over; }
+    }
+};
+func:sign_of = int64(uint32:w) pure never fails { pass is (w >= 2147483648u32) : (w => int64) - 4294967296i64 : (w => int64); };
+
+// The words of an outline of npksvg as those of a scene.
+func:take_outline = NIL(SvgPlayer->:p, fixed uint32[]:from) never fails {
+    drop list_clear(@p.words);
+    int64:i = 0i64;
+    while (i < from.len) decreases (from.len - i) {
+        int64:c = from[i] => int64;
+        int64:n = is (c == CMD_QUAD) : 4i64 : (is (c == CMD_CLOSE) : 0i64 : 2i64);
+        if ((c > CMD_CLOSE) || (i + 1i64 + n > from.len)) { pass NIL; }
+        drop list_push(@p.words, is (c == CMD_MOVE) : OUT_MOVE : (is (c == CMD_LINE) : OUT_LINE : (is (c == CMD_QUAD) : OUT_QUAD : OUT_CLOSE)));
+        i = i + 1i64;
+        int64:k = 0i64;
+        while (k < n) decreases (n - k) { drop list_push(@p.words, (raw sign_of(from[i + k])) =>! int32); k = k + 1i64; }
+        i = i + n;
+    }
+    pass NIL;
+};
+
+// Between two stops SVG mixes the colours and the opacities each by themselves, and a scene mixes colours that are multiplied by alpha. So where both change there are more stops, close enough that nobody sees a difference.
+fixed int64:STOPS_BETWEEN = 16i64;
+func:mixed_byte = uint32(uint32:a, uint32:b, int64:shift, int64:k) pure never fails {
+    int64:x = ((a >> (shift =>! uint32)) & 255u32) => int64;
+    int64:y = ((b >> (shift =>! uint32)) & 255u32) => int64;
+    pass (((x * (STOPS_BETWEEN - k)) + (y * k) + (STOPS_BETWEEN / 2i64)) / STOPS_BETWEEN) =>! uint32;
+};
+func:add_stop = NIL(List<SceneStop>->:out, SceneStop:s) never fails {
+    if ((<-out).count > 0i64) {
+        SceneStop:p = (<-out)[(<-out).count - 1i64];
+        if (((p.color >> 24u32) != (s.color >> 24u32)) && ((p.color & 16777215u32) != (s.color & 16777215u32)) && (s.offset > p.offset)) {
+            int64:k = 1i64;
+            while (k < STOPS_BETWEEN) decreases (STOPS_BETWEEN - k) {
+                drop list_push(out, SceneStop{ offset: p.offset + (((s.offset - p.offset) * k) / STOPS_BETWEEN),
+                                               color: ((raw mixed_byte(p.color, s.color, 24i64, k)) << 24u32) | ((raw mixed_byte(p.color, s.color, 16i64, k)) << 16u32) | ((raw mixed_byte(p.color, s.color, 8i64, k)) << 8u32)
+                                                      | (raw mixed_byte(p.color, s.color, 0i64, k)) });
+                k = k + 1i64;
+            }
+        }
+    }
+    drop list_push(out, s);
+    pass NIL;
+};
+
+func:paint_of = Paint(SvgPlayer->:p, Scene->:s, fixed uint32[]:asset, SvgRecord:q, Transform:m) never fails {
+    if (q.paint_kind == SvgPaintKind.Slot) { pass (raw plain(q.color)); }
+    SvgGradientDef:g = raw svg_gradient(asset, q.gradient);
+    drop list_clear(@p.stops);
+    int64:i = 0i64;
+    while (i < g.stop_count) decreases (g.stop_count - i) {
+        SvgStop:t = raw svg_stop(asset, g.stop_from + i);
+        uint32:c = p.rows.colours[q.colours + i];
+        uint32:a = ((((c >> 24u32) => int64) * q.alpha + 32768i64) >> 16i64) =>! uint32;
+        drop add_stop(@p.stops, SceneStop{ offset: t.offset, color: (c & 16777215u32) | (a << 24u32) });
+        i = i + 1i64;
+    }
+    if (g.stop_count == 0i64) { pass NO_PAINT; }
+    // Its coordinates are whole numbers of 2^scale units of the drawing
+    int64:k = raw between(g.scale, 0i64, 30i64);
+    Transform:own = raw good_affine(Transform{ xx: raw grown(m.xx, k), yx: 0i64, xy: 0i64, yy: raw grown(m.yy, k), dx: m.dx, dy: m.dy });
+    PaintExtend:e = is (g.spread == SvgSpread.Pad) : PaintExtend.Pad : (is (g.spread == SvgSpread.Reflect) : PaintExtend.Reflect : PaintExtend.Repeat);
+    // The largest numbers have 31 bits, and a matrix of a scene takes only what is below 32,768: all is made smaller, and the matrix larger
+    int64:most = raw higher_of(raw higher_of(raw size_of(g.x0), raw size_of(g.y0)), raw higher_of(raw higher_of(raw size_of(g.x1), raw size_of(g.y1)), raw higher_of(raw size_of(g.x2), raw size_of(g.y2))));
+    int64:less = 0i64;
+    while ((most >> less) >= 16384i64) decreases (64i64 - less) { less = less + 1i64; }
+    Transform:big = raw good_affine(Transform{ xx: raw grown(own.xx, less), yx: 0i64, xy: 0i64, yy: raw grown(own.yy, less), dx: own.dx, dy: own.dy });
+    Spot:a = Spot{ x: (g.x0 << 16i64) >> less, y: (g.y0 << 16i64) >> less };
+    Spot:b = Spot{ x: (g.x1 << 16i64) >> less, y: (g.y1 << 16i64) >> less };
+    if (!g.radial) { pass (raw linear_between(s, e, p.stops[0i64...p.stops.count], a, b, big, false)); }
+    // Turned so that the inner circle lies on the first of its axes
+    Spot:c = Spot{ x: (g.x2 << 16i64) >> less, y: (g.y2 << 16i64) >> less };
+    int64:n = raw length_of(g.fx, g.fy);
+    Transform:axes = Transform{ xx: b.x << 16i64, xy: b.y << 16i64, yx: c.x << 16i64, yy: c.y << 16i64, dx: a.x, dy: a.y };
+    if (g.fy != 0i64) {
+        int64:cosine = (g.fx << 32i64) / n;
+        int64:sine = (g.fy << 32i64) / n;
+        axes = raw affine_then(Transform{ xx: cosine, yx: -sine, xy: sine, yy: cosine, dx: 0i64, dy: 0i64 }, axes);
+    }
+    else if (g.fx < 0i64) { axes.xx = -axes.xx; axes.xy = -axes.xy; axes.yx = -axes.yx; axes.yy = -axes.yy; }
+    pass (raw add_gradient_px(s, PaintKind.Radial, e, p.stops[0i64...p.stops.count], raw affine_then(axes, big), n, g.fr, false));
+};
+func:size_of = int64(int64:v) pure never fails { pass is (v < 0i64) : -v : v; };
+func:grown = int64(int64:v, int64:bits) pure never fails {
+    int64:b = v;
+    int64:k = bits;
+    while (k > 0i64) decreases k { k = k - 1i64; if (((is (b < 0i64) : -b : b)) < MOST_FACTOR) { b = b * 2i64; } }
+    pass b;
+};
+
+// A picture of the drawing goes through its matrix, whose corners are those of its first pixel, of the end of its first row and of the end of its first column.
+func:put_image = NIL(Scene->:s, SvgImage:g, PictureId:picture, Transform:m, int64:alpha) never fails {
+    PointQ6:o = raw affine_point(m, g.x, g.y, 0i64);
+    PointQ6:a = raw affine_point(m, g.x + g.ax, g.y + g.ay, 0i64);
+    PointQ6:b = raw affine_point(m, g.x + g.bx, g.y + g.by, 0i64);
+    int64:w = raw higher_of((raw length_of(a.x - o.x, a.y - o.y)) >> 6i64, 1i64);
+    int64:h = raw higher_of((raw length_of(b.x - o.x, b.y - o.y)) >> 6i64, 1i64);
+    PictureStyle:q = PLAIN_PICTURE;
+    q.smooth = g.smooth;
+    q.opacity = ((alpha * 255i64) + 32768i64) >> 16i64;
+    SceneSlot:t = STAY;
+    // From a picture of w x h pixels at the origin to where it belongs
+    t.matrix = Transform{ xx: ((a.x - o.x) << 26i64) / w, xy: ((a.y - o.y) << 26i64) / w, yx: ((b.x - o.x) << 26i64) / h, yy: ((b.y - o.y) << 26i64) / h, dx: o.x << 10i64, dy: o.y << 10i64 };
+    drop open_slot(s, t);
+    drop put_picture_px(s, picture, PixelBox{ x0: 0i64, y0: 0i64, x1: w, y1: h }, q);
+    drop close_slot(s);
+    pass NIL;
+};
+
+// Draws one into `place`, which is in 64ths of a pixel of the target. `pictures` are those in the drawing, by their numbers there: see read_svg_pictures. False when the asset can't be read.
+pub func:draw_svg_px = bool(SvgPlayer->:p, Scene->:s, fixed uint32[]:asset, SvgViewport:place, ThemeSlotPalette:palette, fixed PictureId[]:pictures) never fails {
+    SvgEmitted:e = raw emit_svg(asset, place, palette, SVG_ALL_CAPS, @p.rows);
+    if (e.code != SvgError.None) { pass false; }
+    Transform:m = AS_IT_IS;
+    int64:outlines = raw section_from(asset, Section.Outlines);
+    int64:i = 0i64;
+    while (i < e.records) decreases (e.records - i) {
+        SvgRecord:q = p.rows.records[i];
+        i = i + 1i64;
+        pick (q.kind) {
+            (SvgRecordKind.Begin) {
+                // ((v scale + 2^26) >> 27) + shift is in 64ths of a pixel
+                m = raw good_affine(Transform{ xx: q.scale_x >> 1i64, yx: 0i64, xy: 0i64, yy: q.scale_y >> 1i64, dx: q.shift_x << 10i64, dy: q.shift_y << 10i64 });
+            },
+            (SvgRecordKind.Path) {
+                if (q.in_scratch) { drop take_outline(p, p.rows.outlines[q.from...(q.from + q.count)]); } else { drop take_outline(p, asset[(outlines + q.from)...(outlines + q.from + q.count)]); }
+                Paint:t = raw paint_of(p, s, asset, q, m);
+                drop draw_shape_px(s, p.words[0i64...p.words.count], m, q.even_odd, t);
+            },
+            (SvgRecordKind.ClipPath) {
+                drop take_outline(p, asset[(outlines + q.from)...(outlines + q.from + q.count)]);
+                drop open_shape_clip_px(s, p.words[0i64...p.words.count], m, q.even_odd);
+            },
+            (SvgRecordKind.ClipRect) {
+                PointQ6:from = raw affine_point(m, q.bounds.x0, q.bounds.y0, 0i64);
+                PointQ6:to = raw affine_point(m, q.bounds.x1, q.bounds.y1, 0i64);
+                drop open_box_clip_px(s, BoxQ6{ x0: from.x, y0: from.y, x1: to.x, y1: to.y });
+            },
+            (SvgRecordKind.PopClip) { drop close_clip(s); },
+            (SvgRecordKind.Layer) { drop open_layer(s, LayerStyle{ opacity: ((q.alpha * 255i64) + 32768i64) >> 16i64, blend: raw blend_from(q.blend), blur: 0i64, stand_in: 0u32 }); },
+            (SvgRecordKind.PopLayer) { drop close_layer(s); },
+            (SvgRecordKind.Mask) { drop open_mask(s, q.luminance); },
+            (SvgRecordKind.EndMask) { drop close_mask(s); },
+            (SvgRecordKind.Image) { if ((q.image >= 0i64) && (q.image < pictures.len)) { drop put_image(s, raw svg_image(asset, q.image), pictures[q.image], m, q.alpha); } },
+            (SvgRecordKind.End) { }
+        }
+    }
+    pass true;
+};
+
+// The same in a box of logical units, whose edges go to whole pixels.
+pub func:draw_svg = bool(SvgPlayer->:p, Scene->:s, fixed uint32[]:asset, BoxQ6:box, ThemeSlotPalette:palette, fixed PictureId[]:pictures) never fails {
+    PixelBox:b = raw snapped(s, box);
+    if (raw is_nowhere(b)) { pass true; }
+    pass (raw draw_svg_px(p, s, asset, SvgViewport{ x: b.x0 << 6i64, y: b.y0 << 6i64, w: (b.x1 - b.x0) << 6i64, h: (b.y1 - b.y0) << 6i64, scale_120: s.scale_120 }, palette, pictures));
+};

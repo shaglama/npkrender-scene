@@ -1,0 +1,37 @@
+mod:ramp_spots;
+
+// The colours of gradients as rows of pages, for a renderer that looks them up there.
+use "../contracts/geometry.npk".*;
+use "../contracts/scene.npk".{Scene};
+use "./atlas.npk".*;
+use "./ramps.npk".*;
+
+#[derive(Copy)]
+struct:SpotOfRamp = { uint64:key; int64:opacity; AtlasSpot:spot; };
+pub struct:RampSpots = { List<SpotOfRamp>:list; Ramp:ramp; };
+pub func:ramp_spots = RampSpots() never fails { pass RampSpots{ list: raw list_init::<SpotOfRamp>(8i64), ramp: raw new_ramp() }; };
+fixed int64:MOST_RAMP_SPOTS = 1024i64;
+
+// The row for a gradient of the scene, times an opacity. NO_SPOT when there is no room.
+pub func:find_ramp = AtlasSpot(RampSpots->:t, Atlas->:a, Scene->:s, int64:gradient, int64:opacity) never fails {
+    uint64:key = s.gradients[gradient].key;
+    int64:i = t.list.count;
+    int64:gone = -1i64;
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        if ((t.list[i].key == key) && (t.list[i].opacity == opacity)) {
+            if (raw atlas_has(a, t.list[i].spot)) { pass t.list[i].spot; }
+            gone = i;
+            break;
+        }
+    }
+    drop make_ramp(s, @s.gradients[gradient], opacity, @t.ramp);
+    AtlasSpot:p = raw atlas_place(a, AtlasFormat.Colour, RAMP_COLOURS, 1i64);
+    if (p.page < 0i64) { pass NO_SPOT; }
+    discard(raw atlas_write_words(a, p, t.ramp.colours[0i64...RAMP_COLOURS], RAMP_COLOURS));
+    SpotOfRamp:r = SpotOfRamp{ key: key, opacity: opacity, spot: p };
+    if (gone >= 0i64) { t.list[gone] = r; pass p; }
+    if (t.list.count >= MOST_RAMP_SPOTS) { drop list_clear(@t.list); }
+    drop list_push(@t.list, r);
+    pass p;
+};

@@ -1,0 +1,552 @@
+mod:player;
+
+// Plays a script: calls of the scene builder and of the renderer, one after the other, as tests/script.py writes them. Each is two numbers, what to do and how many bytes follow, then its numbers of 8 bytes
+// and what else it has. Answers go to standard output, each with its length before it.
+use "../src/contracts/geometry.npk".*;
+use "../src/contracts/scene.npk".*;
+use "../src/contracts/renderer_types.npk".*;
+use "../src/scene/scene_builder.npk".*;
+use "../src/scene/frame_view.npk".{next_change};
+use "../src/scene/svg_scene.npk".*;
+use "../../npksvg/src/contracts/svg_types.npk".{SvgCompileOptions, SvgError, svg_options};
+use "../../npksvg/src/contracts/compiled_ir.npk".{SvgInfo, svg_info};
+use "../../npksvg/src/lower/compile_svg.npk".{CompiledSvg, compile_svg_bytes};
+use "../../npksvg/src/lower/scene_emitter.npk".{ThemeSlotPalette, SvgThemeSource, bind_svg_theme};
+use "../../npksvg/src/lower/text_image_hooks.npk".{NoHooks, no_hooks};
+use "../src/assets/assets.npk".*;
+use "../src/assets/atlas.npk".*;
+use "../src/assets/pictures.npk".*;
+use "../src/assets/shaders.npk".*;
+use "../src/assets/streams.npk".*;
+use "../src/glyph/glyph_cache.npk".*;
+use "../src/glyph/slug_packer.npk".{SlugSpot};
+use "../src/api/scene_renderer.npk".*;
+use "../../npkrender-gpu/src/contracts/gpu_types.npk".{GpuDmaBufImage};
+use "../src/api/frame_stats.npk".*;
+use "../src/api/picture_diff.npk".*;
+use "../src/adapters/gpu_backend.npk".{gpu_complaints, gpu_process};
+use "../../npktext-shape/src/api/npktext_shape_api.npk".{FaceId, FontId, VariationAxisCoord, face_open, font_create, Direction, ShapeNoSlot, ShapeStaleHandle, ShapeBadFont, ShapeTooLarge, ShapeBadRange};
+use "../src/api/text_line.npk".{shape_line};
+use "../../npkrender-gpu/src/contracts/gpu_records.npk".{GpuFrameDesc};
+use "./batch.npk".{load_file, FileBytes, write_full, STDOUT};
+use "./words.npk".*;
+
+fixed int64:SYS_KILL = 62i64;
+fixed int64:SYS_PREAD = 17i64;
+fixed int64:SYS_FCNTL = 72i64;
+fixed int64:SYS_READ = 0i64;
+fixed int64:SYS_OPEN = 2i64;
+fixed int64:SYS_CLOSE = 3i64;
+struct:Drawing = { List<uint32>:words; List<PictureId>:pictures; };
+// Every colour is what the drawing itself says
+struct:NoTheme = { bool:nothing; };
+impl:NoTheme:SvgThemeSource = { func:colour_of = int64(NoTheme->:self, fixed uint8[]:name) never fails { pass -1i64; }; };
+struct:World = { List<Drawing>:drawings; SvgPlayer:svg; List<StreamId>:streams; List<ShaderId>:shaders; List<FrameBuffer>:shown; SceneRenderer:r; Scene:s; List<SurfaceId>:surfaces; List<PictureId>:pictures; List<FontId>:fonts; Paint:last; Out:o; int64:visual; };
+
+#[derive(Copy)]
+struct:At = { int64:n; int64:rest; int64:to; };         // where the numbers are, and what is behind them
+
+func:n64 = int64(fixed uint8[]:b, At:a, int64:i) never fails { pass (is (a.n + (8i64 * i) + 8i64 <= a.to) : raw get64(b, a.n + (8i64 * i)) : 0i64); };
+func:box_at = BoxQ6(fixed uint8[]:b, At:a, int64:i) never fails { pass BoxQ6{ x0: raw n64(b, a, i), y0: raw n64(b, a, i + 1i64), x1: raw n64(b, a, i + 2i64), y1: raw n64(b, a, i + 3i64) }; };
+func:corners_at = Corners(fixed uint8[]:b, At:a, int64:i) never fails {
+    pass Corners{ top_left: raw n64(b, a, i), top_right: raw n64(b, a, i + 1i64), bottom_right: raw n64(b, a, i + 2i64), bottom_left: raw n64(b, a, i + 3i64) };
+};
+func:edges_at = Edges(fixed uint8[]:b, At:a, int64:i) never fails { pass Edges{ top: raw n64(b, a, i), right: raw n64(b, a, i + 1i64), bottom: raw n64(b, a, i + 2i64), left: raw n64(b, a, i + 3i64) }; };
+func:affine_at = Transform(fixed uint8[]:b, At:a, int64:i) never fails {
+    pass Transform{ xx: raw n64(b, a, i), yx: raw n64(b, a, i + 1i64), xy: raw n64(b, a, i + 2i64), yy: raw n64(b, a, i + 3i64), dx: raw n64(b, a, i + 4i64), dy: raw n64(b, a, i + 5i64) };
+};
+func:color_at = uint32(fixed uint8[]:b, At:a, int64:i) never fails { pass (raw n64(b, a, i)) =>! uint32; };
+func:is_at = bool(fixed uint8[]:b, At:a, int64:i) never fails { pass ((raw n64(b, a, i)) != 0i64); };
+// A gradient by its number, or a colour when that is below 0
+func:paint_at = Paint(fixed uint8[]:b, At:a, int64:i) never fails { pass Paint{ gradient: raw n64(b, a, i), color: raw color_at(b, a, i + 1i64) }; };
+
+func:words_from = List<int32>(fixed uint8[]:b, int64:from, int64:to) never fails {
+    List<int32>:l = raw list_init::<int32>(64i64);
+    int64:i = from;
+    while (i + 4i64 <= to) decreases (to - i) {
+        drop list_push(@l, ((b[i] => uint32) | ((b[i + 1i64] => uint32) << 8u32) | ((b[i + 2i64] => uint32) << 16u32) | ((b[i + 3i64] => uint32) << 24u32)) =>! int32);
+        i = i + 4i64;
+    }
+    pass l;
+};
+func:blend_at = Blend(int64:k) pure never fails {
+    pick (k) {
+        (0i64) { pass Blend.Over; }, (1i64) { pass Blend.Multiply; }, (2i64) { pass Blend.Screen; }, (3i64) { pass Blend.Overlay; }, (4i64) { pass Blend.Darken; }, (5i64) { pass Blend.Lighten; },
+        (6i64) { pass Blend.ColorDodge; }, (7i64) { pass Blend.ColorBurn; }, (8i64) { pass Blend.HardLight; }, (9i64) { pass Blend.SoftLight; }, (10i64) { pass Blend.Difference; },
+        (11i64) { pass Blend.Exclusion; }, (12i64) { pass Blend.Hue; }, (13i64) { pass Blend.Saturation; }, (14i64) { pass Blend.Color; }, (15i64) { pass Blend.Luminosity; }, (*) { pass Blend.Plus; }
+    }
+};
+func:style_at = PictureStyle(fixed uint8[]:b, At:a, int64:i) never fails {
+    pass PictureStyle{ source_x0: raw n64(b, a, i), source_y0: raw n64(b, a, i + 1i64), source_x1: raw n64(b, a, i + 2i64), source_y1: raw n64(b, a, i + 3i64), radii: raw corners_at(b, a, i + 4i64),
+                       opacity: raw n64(b, a, i + 8i64), smooth: raw is_at(b, a, i + 9i64), tinted: raw is_at(b, a, i + 10i64), tint: raw color_at(b, a, i + 11i64) };
+};
+
+// The calls of the builder. False for one that isn't its own.
+func:build = bool(World->:w, int64:what, fixed uint8[]:b, At:a) never fails {
+    Scene->:s = @w.s;
+    pick (what) {
+        (1i64) { drop begin_scene(s, raw n64(b, a, 0i64), raw n64(b, a, 1i64), raw n64(b, a, 2i64), raw color_at(b, a, 3i64)); },
+        (2i64) { drop draw_quad(s, raw box_at(b, a, 0i64), QuadStyle{ fill: raw paint_at(b, a, 4i64), radii: raw corners_at(b, a, 6i64), border: raw edges_at(b, a, 10i64), border_color: raw color_at(b, a, 14i64) }); },
+        (3i64) {
+            drop draw_shadow(s, raw box_at(b, a, 0i64), ShadowStyle{ radii: raw corners_at(b, a, 4i64), dx: raw n64(b, a, 8i64), dy: raw n64(b, a, 9i64), spread: raw n64(b, a, 10i64), sigma: raw n64(b, a, 11i64),
+                                                                    color: raw color_at(b, a, 12i64), inset: raw is_at(b, a, 13i64) });
+        },
+        (4i64) {
+            List<RunGlyph>:g = raw list_init::<RunGlyph>(16i64);
+            int64:p = a.n + 80i64;
+            while (p + 24i64 <= a.to) decreases (a.to - p) { drop list_push(@g, RunGlyph{ glyph: (raw get64(b, p)) =>! uint32, x: raw get64(b, p + 8i64), y: raw get64(b, p + 16i64) }); p = p + 24i64; }
+            drop draw_glyphs(s, w.fonts[raw n64(b, a, 0i64)].i, raw n64(b, a, 1i64), PointQ6{ x: raw n64(b, a, 2i64), y: raw n64(b, a, 3i64) }, g[0i64...g.count], raw n64(b, a, 4i64),
+                             TextStyle{ color: raw color_at(b, a, 5i64), stripes: raw is_at(b, a, 6i64), bold: raw is_at(b, a, 7i64), slanted: raw is_at(b, a, 8i64) });
+        },
+        (5i64) {
+            List<int32>:o = raw words_from(b, a.n + 72i64, a.to);
+            drop draw_shape(s, o[0i64...o.count], raw affine_at(b, a, 0i64), raw is_at(b, a, 6i64), raw paint_at(b, a, 7i64));
+        },
+        (6i64) {
+            int64:k = raw n64(b, a, 4i64);
+            drop draw_text_line(s, raw n64(b, a, 0i64), raw n64(b, a, 1i64), raw n64(b, a, 2i64), raw n64(b, a, 3i64),
+                                is (k == 0i64) : LineStyle.Solid : (is (k == 1i64) : LineStyle.Double : (is (k == 2i64) : LineStyle.Dashed : (is (k == 3i64) : LineStyle.Dotted : LineStyle.Wavy))), raw color_at(b, a, 5i64));
+        },
+        (7i64) {
+            List<SceneStop>:t = raw list_init::<SceneStop>(4i64);
+            int64:p = a.n + 88i64;
+            while (p + 16i64 <= a.to) decreases (a.to - p) { drop list_push(@t, SceneStop{ offset: raw get64(b, p), color: (raw get64(b, p + 8i64)) =>! uint32 }); p = p + 16i64; }
+            int64:k = raw n64(b, a, 0i64);
+            int64:e = raw n64(b, a, 1i64);
+            Paint:q = raw add_gradient(s, is (k == 0i64) : PaintKind.Linear : (is (k == 1i64) : PaintKind.Radial : PaintKind.Conic),
+                                       is (e == 0i64) : PaintExtend.Pad : (is (e == 1i64) : PaintExtend.Repeat : PaintExtend.Reflect), t[0i64...t.count], raw affine_at(b, a, 2i64), raw n64(b, a, 8i64), raw n64(b, a, 9i64),
+                                       raw is_at(b, a, 10i64));
+            w.last = q;
+        },
+        (8i64) { drop draw_picture(s, w.pictures[raw n64(b, a, 0i64)], raw box_at(b, a, 1i64), raw style_at(b, a, 5i64)); },
+        (9i64) {
+            drop draw_nine(s, w.pictures[raw n64(b, a, 0i64)], raw n64(b, a, 1i64), raw n64(b, a, 2i64), raw edges_at(b, a, 3i64), raw box_at(b, a, 7i64), raw edges_at(b, a, 11i64), raw style_at(b, a, 15i64));
+        },
+        (10i64) { drop open_clip(s, raw box_at(b, a, 0i64), raw corners_at(b, a, 4i64)); },
+        (11i64) {
+            List<int32>:o = raw words_from(b, a.n + 56i64, a.to);
+            drop open_shape_clip(s, o[0i64...o.count], raw affine_at(b, a, 0i64), raw is_at(b, a, 6i64));
+        },
+        (23i64) { drop open_box_clip_px(s, raw box_at(b, a, 0i64)); },
+        (24i64) {               // text that is shaped: font, size, its left end and line, colour, whether it goes to the left, stripes, bold; and the text
+            List<RunGlyph>:g = raw list_init::<RunGlyph>(16i64);
+            FontId:f = w.fonts[raw n64(b, a, 0i64)];
+            int64:size = raw n64(b, a, 1i64);
+            Result<int64>:r = shape_line(@w.r.assets.fonts, f, b[(a.n + 64i64)...a.to], size, is (raw is_at(b, a, 5i64)) : Direction.Rtl : Direction.Ltr, @g);
+            if (r.is_error) { pass true; }
+            drop draw_glyphs(s, f.i, size, PointQ6{ x: raw n64(b, a, 2i64), y: raw n64(b, a, 3i64) }, g[0i64...g.count], 2i64 * size, TextStyle{ color: raw color_at(b, a, 4i64), stripes: raw is_at(b, a, 6i64), bold: raw is_at(b, a, 7i64), slanted: false });
+        },
+        (12i64) { drop close_clip(s); },
+        (13i64) { drop open_layer(s, LayerStyle{ opacity: raw n64(b, a, 0i64), blend: raw blend_at(raw n64(b, a, 1i64)), blur: raw n64(b, a, 2i64), stand_in: raw color_at(b, a, 3i64) }); },
+        (14i64) { drop close_layer(s); },
+        (15i64) { drop open_mask(s, raw is_at(b, a, 0i64)); },
+        (16i64) { drop close_mask(s); },
+        (20i64) { drop draw_stream(s, w.streams[raw n64(b, a, 0i64)], raw box_at(b, a, 1i64), raw style_at(b, a, 5i64)); },
+        (21i64) {               // a widget: its shader, box, time and the picture that stands in for it, and its parameters
+            PictureId:instead = is ((raw n64(b, a, 6i64)) < 0i64) : NO_PICTURE : w.pictures[raw higher_of(raw n64(b, a, 6i64), 0i64)];
+            drop draw_widget(s, w.shaders[raw n64(b, a, 0i64)], raw box_at(b, a, 1i64), b[(a.n + 56i64)...a.to], raw n64(b, a, 5i64), instead);
+        },
+        (22i64) {               // a drawing: its number, box, and the colour that it takes for currentColor
+            int64:k = raw n64(b, a, 0i64);
+            int64:n = w.drawings[k].words.count;
+            NoTheme:t = NoTheme{ nothing: false };
+            ThemeSlotPalette:p = raw bind_svg_theme(w.drawings[k].words[0i64...n], @t, raw color_at(b, a, 5i64));
+            int64:m = w.drawings[k].pictures.count;
+            discard(raw draw_svg(@w.svg, s, w.drawings[k].words[0i64...n], raw box_at(b, a, 1i64), p, w.drawings[k].pictures[0i64...m]));
+        },
+        (17i64) {
+            int64:k = raw n64(b, a, 0i64);
+            drop open_slot(s, SceneSlot{ kind: is (k == 0i64) : SlotKind.Still : (is (k == 1i64) : SlotKind.Spin : (is (k == 2i64) : SlotKind.Slide : (is (k == 3i64) : SlotKind.March : (is (k == 4i64) : SlotKind.Pulse
+                                               : (is (k == 5i64) : SlotKind.Blink : SlotKind.Host))))), parent: 0i64, matrix: raw affine_at(b, a, 1i64), middle: PointQ6{ x: raw n64(b, a, 7i64), y: raw n64(b, a, 8i64) },
+                                         period_ns: raw n64(b, a, 9i64), phase_ns: raw n64(b, a, 10i64), amount_x: raw n64(b, a, 11i64), amount_y: raw n64(b, a, 12i64), low: raw n64(b, a, 13i64), high: raw n64(b, a, 14i64),
+                                         host: raw n64(b, a, 15i64), turns: raw is_at(b, a, 16i64) });
+        },
+        (18i64) { drop close_slot(s); },
+        (19i64) { discard(raw set_origin(s, PointQ6{ x: raw n64(b, a, 0i64), y: raw n64(b, a, 1i64) })); },
+        (*) { pass false; }
+    }
+    pass true;
+};
+
+// What is on a page at a spot.
+func:put_spot = NIL(Out->:o, Atlas->:a, AtlasSpot:s) never fails {
+    int64:size = raw format_size(a.pages[s.page].format);
+    int64:y = 0i64;
+    while (y < s.h) decreases (s.h - y) {
+        int64:from = size * (((s.y + y) * a.pages[s.page].width) + s.x);
+        drop put_text(o, a.pages[s.page].bytes[from...(from + (size * s.w))]);
+        y = y + 1i64;
+    }
+    pass NIL;
+};
+
+func:end_number = int64(FrameEnd:e) pure never fails { pass e =>! int64; };
+
+// Those of the renderer. An answer is its length and that many bytes.
+func:put_words = NIL(Out->:o, List<uint32>->:l) never fails {
+    int64:i = 0i64;
+    while (i < (<-l).count) decreases ((<-l).count - i) { drop put32(o, (<-l)[i] => int64); i = i + 1i64; }
+    pass NIL;
+};
+
+async func:play = NIL(World->:w, int64:what, fixed uint8[]:b, At:a) {
+    w.o.n = 0i64;
+    pick (what) {
+        (26i64) {               // a pause until this moment: whatever can be done ahead is
+            bool:more = true;
+            int64:steps = 0i64;
+            while (more && (steps < 1000i64)) decreases (1000i64 - steps) { more = relay (await work_ahead(@w.r, raw n64(b, a, 0i64))); steps = steps + 1i64; }
+            drop put64(@w.o, w.r.state =>! int64);
+            drop put64(@w.o, steps);
+        },
+        (27i64) {               // the driver of the GPU dies, or stops: a signal
+            int64:p = raw gpu_process(@w.r.gpu);
+            if (p > 1i64) { Result<int64>:e = sys(SYS_KILL, p, raw n64(b, a, 0i64)); if (e.is_error) { } }
+            drop put64(@w.o, p);
+        },
+        (28i64) {               // how the GPU is
+            drop put64(@w.o, w.r.state =>! int64);
+            drop put64(@w.o, w.r.losses);
+            drop put64(@w.o, w.r.fallbacks);
+            drop put64(@w.o, w.r.gpu.refused);
+            Result<int64>:n = await gpu_complaints(@w.r.gpu);
+            drop put64(@w.o, n ?| -1i64);
+            string:why = string_concat(w.r.gpu.why, "");
+            drop put_text(@w.o, string_bytes(why));
+        },
+        (29i64) {               // the GPU: the driver, and lines for its environment behind a 0. Begun until it draws, or can't
+            string[3]:s = ["", "", ""];
+            int64:k = 0i64;
+            int64:from = a.n + 8i64;
+            int64:i = from;
+            while ((i <= a.to) && (k < 3i64)) decreases (a.to + 1i64 - i) {
+                bool:over = (i == a.to);
+                if (!over) { over = (b[i] == 0u8); }
+                if (over) { fixed uint8[]:part = b[from...i]; s[k] = string_from_bytes(part.ptr, part.len); k = k + 1i64; from = i + 1i64; }
+                i = i + 1i64;
+            }
+            w.r.policy = is ((raw n64(b, a, 0i64)) == 0i64) : RendererPolicy.OnlyGpu : RendererPolicy.Automatic;
+            GpuSetup:g = raw gpu_setup(s[0i64]);
+            g.env = string_concat(s[1i64], "");
+            g.cache_dir = string_concat(s[2i64], "");
+            g.x_visual = w.visual;
+            drop use_gpu(@w.r, move(g));
+            bool:more = true;
+            int64:steps = 0i64;
+            while (more && (steps < 1000i64)) decreases (1000i64 - steps) { more = relay (await work_ahead(@w.r, 0i64)); steps = steps + 1i64; }
+            drop put64(@w.o, w.r.state =>! int64);
+            drop put64(@w.o, steps);
+        },
+        (30i64) {               // a surface: kind, way, width, height, whether it is see-through
+            int64:k = raw n64(b, a, 0i64);
+            SurfaceDesc:d = raw surface_desc(is (k == 0i64) : SurfaceKind.Memory : (is (k == 1i64) : SurfaceKind.Shared : SurfaceKind.Screen), raw n64(b, a, 2i64), raw n64(b, a, 3i64));
+            d.see_through = raw is_at(b, a, 4i64);
+            int64:way = raw n64(b, a, 1i64);
+            d.way = is (way == 0i64) : GpuWay.Copied : (is (way == 1i64) : GpuWay.XWindow : GpuWay.Handed);
+            d.x_window = raw n64(b, a, 5i64);
+            d.fourcc = raw n64(b, a, 6i64);
+            if (way == 2i64) { drop list_push(@d.modifiers, raw n64(b, a, 7i64)); }
+            SurfaceId:s = relay (await open_surface(@w.r, move(d)));
+            drop list_push(@w.surfaces, s);
+            drop put64(@w.o, s.id);
+        },
+        (62i64) { w.visual = raw n64(b, a, 0i64); },        // of the windows, before the GPU begins
+        (64i64) {               // some milliseconds of nothing
+            await sleep(raw duration_ns(1000000i64 * (raw n64(b, a, 0i64)))) ?| NIL;
+        },
+        (63i64) {               // how a frame was handed over: kind, slot, turn, and of an image of the GPU the file, format, modifier, offset, pitch, and its pixels when they lie in rows
+            FrameBuffer:q = w.shown[raw n64(b, a, 1i64)];
+            GpuDmaBufImage:m = raw surface_image(@w.r, w.surfaces[raw n64(b, a, 0i64)], q);
+            int64[8]:v = [q.kind =>! int64, q.slot, q.turn, m.file, m.fourcc, m.modifier, m.offset[0i64], m.pitch[0i64]];
+            int64:i = 0i64;
+            while (i < 8i64) decreases (8i64 - i) { drop put64(@w.o, v[i]); i = i + 1i64; }
+            if ((q.kind == BufferKind.Handed) && (m.file >= 0i64) && (m.modifier == 0i64)) {
+                int64:size = m.offset[0i64] + (m.height * m.pitch[0i64]);
+                Result<int64>:at = sys(9i64, 0i64, size, 1i64, 1i64, m.file, 0i64);
+                int64:address = at ?| 0i64;
+                if (address > 0i64) {
+                    uint8[]:p = #wild_slice<uint8>(#wild_ptr<uint8>(address), size);
+                    drop put_text(@w.o, p[0i64...size]);
+                    Result<int64>:u = sys(11i64, address, size);
+                    if (u.is_error) { }
+                }
+            }
+        },
+        (31i64) { drop put64(@w.o, is (raw resize_surface(@w.r, w.surfaces[raw n64(b, a, 0i64)], raw n64(b, a, 1i64), raw n64(b, a, 2i64))) : 1i64 : 0i64); },
+        (32i64) {               // a picture: width, height, its bytes
+            PictureId:p = raw add_picture(@w.r.assets.pictures, raw n64(b, a, 0i64), raw n64(b, a, 1i64), b[(a.n + 16i64)...a.to], 4i64 * (raw n64(b, a, 0i64)));
+            drop list_push(@w.pictures, p);
+            drop put64(@w.o, p.id);
+        },
+        (33i64) {               // other pixels for one: its number, x, y, width, height, its bytes
+            drop put64(@w.o, is (raw change_picture(@w.r.assets.pictures, w.pictures[raw n64(b, a, 0i64)], raw n64(b, a, 1i64), raw n64(b, a, 2i64), raw n64(b, a, 3i64), raw n64(b, a, 4i64), b[(a.n + 40i64)...a.to],
+                                                    4i64 * (raw n64(b, a, 3i64)))) : 1i64 : 0i64);
+        },
+        (34i64) { drop drop_picture(@w.r.assets.pictures, w.pictures[raw n64(b, a, 0i64)]); },
+        (35i64) {               // a font: its file
+            buffer:file = buffer_new(a.to - a.n);
+            int64:i = 0i64;
+            while (i < file.len) decreases (file.len - i) { file[i] = b[a.n + i]; i = i + 1i64; }
+            FaceId:face = relay face_open(@w.r.assets.fonts, move(file), 0i32);
+            VariationAxisCoord[1]:none = [];
+            FontId:f = relay font_create(@w.r.assets.fonts, face, none[0i64...0i64]);
+            drop list_push(@w.fonts, f);
+        },
+        (36i64) { drop set_host_slot(@w.r, w.surfaces[raw n64(b, a, 0i64)], raw n64(b, a, 1i64), SlotNow{ m: raw affine_at(b, a, 2i64), opacity: raw n64(b, a, 8i64) }); },
+        (37i64) {               // a frame: the surface, and when
+            discard(raw end_scene(@w.s));
+            int64:first = w.r.assets.glyphs.made + w.r.assets.shapes.made;
+            SurfaceId:s = w.surfaces[raw n64(b, a, 0i64)];
+            FrameResult:f = relay (await draw_scene(@w.r, s, @w.s, raw n64(b, a, 1i64)));
+            drop list_push(@w.shown, f.picture);
+            drop put64(@w.o, raw end_number(f.became));
+            drop put64(@w.o, f.drawn_by =>! int64);
+            drop put64(@w.o, w.s.fault =>! int64);
+            drop put64(@w.o, w.r.assets.glyphs.made + w.r.assets.shapes.made - first);
+            drop put64(@w.o, w.s.cmds.count);
+            drop put64(@w.o, raw next_change(@w.s, raw n64(b, a, 1i64)));
+            drop put64(@w.o, is (w.r.changes.scrolled) : 1i64 : 0i64);
+            drop put64(@w.o, f.picture.slot);
+            drop put64(@w.o, w.r.damage.count);
+            int64:i = 0i64;
+            while (i < w.r.damage.count) decreases (w.r.damage.count - i) {
+                PixelBox:q = w.r.damage[i];
+                drop put64(@w.o, q.x0);
+                drop put64(@w.o, q.y0);
+                drop put64(@w.o, q.x1);
+                drop put64(@w.o, q.y1);
+                i = i + 1i64;
+            }
+        },
+        (38i64) {               // its pixels: the surface, and how many
+            buffer:p = buffer_new(raw n64(b, a, 1i64));
+            bool:good = relay (await read_surface(@w.r, w.surfaces[raw n64(b, a, 0i64)], p[0i64...p.len]));
+            if (good) { drop put_text(@w.o, p[0i64...p.len]); }
+        },
+        (40i64) {               // glyphs as they are on their pages: of each the font, size, number, quarter of a pixel, stripes, bold, slanted, colour. Of each its form, left, top, width, height, and its pixels
+            int64:p = a.n;
+            while (p + 64i64 <= a.to) decreases (a.to - p) {
+                GlyphWish:q = GlyphWish{ font: w.fonts[raw get64(b, p)].i, size: raw get64(b, p + 8i64), color: (raw get64(b, p + 56i64)) =>! uint32, stripes: (raw get64(b, p + 32i64)) != 0i64,
+                                         bold: (raw get64(b, p + 40i64)) != 0i64, slanted: (raw get64(b, p + 48i64)) != 0i64 };
+                drop next_atlas_frame(@w.r.assets.atlas);
+                GlyphSpot:g = raw find_glyph(@w.r.assets.glyphs, @w.r.assets.ink, @w.r.assets.atlas, @w.r.assets.fonts, (raw get64(b, p + 16i64)) =>! uint32, raw get64(b, p + 24i64), @q);
+                drop put64(@w.o, g.form =>! int64);
+                drop put64(@w.o, g.left);
+                drop put64(@w.o, g.top);
+                drop put64(@w.o, g.spot.w);
+                drop put64(@w.o, g.spot.h);
+                if (g.form != GlyphForm.Blank) { drop put_spot(@w.o, @w.r.assets.atlas, g.spot); }
+                p = p + 64i64;
+            }
+        },
+        (41i64) { StreamId:q = raw open_stream(@w.r.assets.streams); drop list_push(@w.streams, q); drop put64(@w.o, is (q.id > 0i64) : 1i64 : 0i64); },
+        (42i64) {               // the next frame of a stream: its number, width, height, and pixels. A width of 0 for none
+            int64:width = raw n64(b, a, 1i64);
+            int64:n = a.n + 24i64;
+            bool:good = true;
+            if (width == 0i64) { drop show_nothing(@w.r.assets.streams, w.streams[raw n64(b, a, 0i64)]); }
+            else { good = raw show_pixels(@w.r.assets.streams, @w.r.assets.pictures, w.streams[raw n64(b, a, 0i64)], width, raw n64(b, a, 2i64), b[n...a.to], 4i64 * width); }
+            drop put64(@w.o, is (good) : 1i64 : 0i64);
+        },
+        (43i64) {               // the same of a video: number, width, height, whether it has 10 bits, matrix, and how its numbers are meant
+            int64:width = raw n64(b, a, 1i64);
+            int64:height = raw n64(b, a, 2i64);
+            bool:ten = raw is_at(b, a, 3i64);
+            int64:row = is (ten) : 2i64 * width : width;
+            int64:n = a.n + 64i64;
+            VideoColors:c = VideoColors{ matrix: is ((raw n64(b, a, 4i64)) == 0i64) : VideoMatrix.Bt601 : (is ((raw n64(b, a, 4i64)) == 1i64) : VideoMatrix.Bt709 : VideoMatrix.Bt2020),
+                                         full_range: raw is_at(b, a, 5i64), center_x: raw is_at(b, a, 6i64), center_y: raw is_at(b, a, 7i64) };
+            bool:good = raw show_video(@w.r.assets.streams, w.streams[raw n64(b, a, 0i64)], is (ten) : StreamFormat.P010 : StreamFormat.Nv12, c, width, height, b[n...(n + (row * height))], row,
+                                       b[(n + (row * height))...a.to], row);
+            drop put64(@w.o, is (good) : 1i64 : 0i64);
+        },
+        (44i64) { drop close_stream(@w.r.assets.streams, @w.r.assets.pictures, w.streams[raw n64(b, a, 0i64)]); },
+        (45i64) {               // a shader: how many bytes its parameters have, and its words
+            List<int32>:o = raw words_from(b, a.n + 8i64, a.to);
+            List<uint32>:u = raw list_init::<uint32>(o.count);
+            int64:i = 0i64;
+            while (i < o.count) decreases (o.count - i) { drop list_push(@u, o[i] =>! uint32); i = i + 1i64; }
+            drop list_push(@w.shaders, raw add_shader(@w.r.assets.shaders, u[0i64...u.count], raw n64(b, a, 0i64)));
+        },
+        (46i64) { drop drop_shader(@w.r.assets.shaders, w.shaders[raw n64(b, a, 0i64)]); },
+        (47i64) { drop surface_shown(@w.r, w.surfaces[raw n64(b, a, 0i64)], w.shown[raw n64(b, a, 1i64)]); },       // the window system has the buffer of the frame with this number
+        (48i64) { drop surface_released(@w.r, w.surfaces[raw n64(b, a, 0i64)], w.shown[raw n64(b, a, 1i64)]); },
+        (49i64) {               // what is in the buffer of the frame with this number
+            FrameBuffer:q = w.shown[raw n64(b, a, 0i64)];
+            buffer:p = buffer_new(raw higher_of(4i64 * q.width, 1i64));
+            int64:y = 0i64;
+            while ((q.kind == BufferKind.Shared) && (y < q.height)) decreases (q.height - y) {
+                Result<int64>:n = sys(SYS_PREAD, q.file, p.ptr, p.len, q.offset + (y * q.stride));
+                if ((n ?| 0i64) == p.len) { drop put_text(@w.o, p[0i64...p.len]); }
+                y = y + 1i64;
+            }
+        },
+        (50i64) {               // statistics of the last frame
+            FrameStats:q = w.r.stats;
+            int64[8]:v = [q.look_ns, q.supply_ns, q.draw_ns, q.commands, q.made, q.damage, q.batches, raw time_at(@w.r.times, 50i64)];
+            int64:i = 0i64;
+            while (i < 8i64) decreases (8i64 - i) { drop put64(@w.o, v[i]); i = i + 1i64; }
+            drop put64(@w.o, is (w.r.plain) : 1i64 : 0i64);
+        },
+        (51i64) {               // the last picture as a file: PNG or QOI
+            PictureFile:q = relay (await surface_as_file(@w.r, w.surfaces[raw n64(b, a, 0i64)], is ((raw n64(b, a, 1i64)) == 0i64) : FileKind.Png : FileKind.Qoi));
+            drop put_text(@w.o, q.bytes[0i64...q.length]);
+        },
+        (52i64) {               // two pictures one behind the other: how far apart they are, and a map of that
+            int64:n = (a.to - a.n) / 2i64;
+            PictureDiff:d = raw compare_pictures(b[a.n...(a.n + n)], b[(a.n + n)...a.to]);
+            drop put64(@w.o, d.most);
+            drop put64(@w.o, d.pixels);
+            drop put64(@w.o, d.psnr);
+            buffer:p = buffer_new(n);
+            if (raw heat_map(b[a.n...(a.n + n)], b[(a.n + n)...a.to], p[0i64...n])) { drop put_text(@w.o, p[0i64...n]); }
+        },
+        (53i64) { w.r.most_ns = raw n64(b, a, 0i64); },
+        (54i64) {               // a file read as a picture: its size, and its pixels
+            PictureId:q = raw read_picture(@w.r.assets.pictures, b[a.n...a.to], 0i64);
+            PictureInfo:g = raw picture_info(@w.r.assets.pictures, q);
+            drop list_push(@w.pictures, q);
+            drop put64(@w.o, g.width);
+            drop put64(@w.o, g.height);
+        },
+        (55i64) {               // how many files are open, how many pieces of memory there are, and the driver's process
+            int64:n = 0i64;
+            int64:i = 0i64;
+            while (i < 1024i64) decreases (1024i64 - i) { Result<int64>:e = sys(SYS_FCNTL, i, 1i64); if (!e.is_error) { n = n + 1i64; } i = i + 1i64; }
+            drop put64(@w.o, n);
+            fixed uint8[]:name = string_bytes("/proc/self/maps\0");
+            Result<int64>:file = sys(SYS_OPEN, name.ptr =>! uint8->, 0i64, 0i64);
+            buffer:part = buffer_new(4096i64);
+            n = 0i64;
+            bool:more = !file.is_error;
+            while (more) unbounded {
+                Result<int64>:got = sys(SYS_READ, file ?| -1i64, part.ptr, part.len);
+                int64:k = got ?| 0i64;
+                more = (k > 0i64);
+                while (k > 0i64) decreases k { k = k - 1i64; if (part[k] == 10u8) { n = n + 1i64; } }
+            }
+            if (!file.is_error) { Result<int64>:e = sys(SYS_CLOSE, file ?| -1i64); if (e.is_error) { } }
+            drop put64(@w.o, n);
+            drop put64(@w.o, raw gpu_process(@w.r.gpu));
+        },
+        (56i64) { w.r.gpu.lowering.hides = raw is_at(b, a, 0i64); },
+        (57i64) {               // the words of the last description for the GPU, as bytes: whatever the device does with them, they are the same at every level
+            GpuFrameDesc->:d = @w.r.gpu.lowering.d;
+            drop put64(@w.o, d.batches.count);
+            drop put_words(@w.o, @d.slots);
+            drop put_words(@w.o, @d.opaques);
+            drop put_words(@w.o, @d.rrects);
+            drop put_words(@w.o, @d.shadows);
+            drop put_words(@w.o, @d.glyphs);
+            drop put_words(@w.o, @d.sprites);
+            drop put_words(@w.o, @d.paths);
+            drop put_words(@w.o, @d.slugs);
+        },
+        (58i64) {               // a font that may be broken: how many of its first glyphs have pixels
+            buffer:file = buffer_new(raw higher_of(a.to - a.n, 1i64));
+            int64:i = 0i64;
+            while (a.n + i < a.to) decreases (a.to - a.n - i) { file[i] = b[a.n + i]; i = i + 1i64; }
+            int64:seen = 0i64;
+            Result<FaceId>:face = face_open(@w.r.assets.fonts, move(file), 0i32);
+            if (!face.is_error) {
+                VariationAxisCoord[1]:none = [];
+                Result<FontId>:f = font_create(@w.r.assets.fonts, face ?| FaceId{ i: 0i64 }, none[0i64...0i64]);
+                FontId:font = f ?| FontId{ i: 0i64 };
+                i = 0i64;
+                while ((i < 200i64) && (!f.is_error)) decreases (200i64 - i) {
+                    GlyphWish:q = GlyphWish{ font: font.i, size: 1500i64 + (64i64 * (i % 7i64)), color: 4278190335u32, stripes: (i % 5i64) == 1i64, bold: (i % 5i64) == 2i64, slanted: (i % 5i64) == 3i64 };
+                    drop next_atlas_frame(@w.r.assets.atlas);
+                    GlyphSpot:g = raw find_glyph(@w.r.assets.glyphs, @w.r.assets.ink, @w.r.assets.atlas, @w.r.assets.fonts, i =>! uint32, i & 3i64, @q);
+                    if (g.form != GlyphForm.Blank) { seen = seen + 1i64; }
+                    SlugSpot:c = raw curves_of(@w.r.assets, font.i, i =>! uint32, false);
+                    if (c.there && (c.x1 < c.x0)) { seen = -1000000i64; }
+                    i = i + 1i64;
+                }
+            }
+            drop put64(@w.o, seen);
+        },
+        (59i64) {               // other limits, before anything else: bytes of pages, and of pictures
+            AssetLimits:l = DEFAULT_ASSET_LIMITS;
+            l.atlas_bytes = raw n64(b, a, 0i64);
+            l.picture_bytes = raw n64(b, a, 1i64);
+            w.r = raw scene_renderer(RendererPolicy.OnlyProcessor, l);
+        },
+        (60i64) {               // the pages: how many bytes there are, how many pages, how often one was emptied, and how often there was no room
+            int64:n = 0i64;
+            int64:i = 0i64;
+            while (i < w.r.assets.atlas.pages.count) decreases (w.r.assets.atlas.pages.count - i) { if (w.r.assets.atlas.pages[i].bytes.len > 0i64) { n = n + 1i64; } i = i + 1i64; }
+            drop put64(@w.o, w.r.assets.atlas.bytes);
+            drop put64(@w.o, n);
+            drop put64(@w.o, w.r.assets.atlas.emptied);
+            drop put64(@w.o, w.r.assets.atlas.refused);
+        },
+        (61i64) {               // a drawing: the text of an SVG file. What was wrong with it, how large it wants to be, with 24 fractional bits, and what it has that isn't drawn
+            SvgCompileOptions:o = raw svg_options();
+            NoHooks:h = raw no_hooks();
+            CompiledSvg:c = raw compile_svg_bytes(b[a.n...a.to], @o, @h);
+            drop put64(@w.o, c.status.code =>! int64);
+            if (c.status.code == SvgError.None) {
+                SvgInfo:q = raw svg_info(c.words[0i64...c.words.count]);
+                drop put64(@w.o, q.width);
+                drop put64(@w.o, q.height);
+                drop put64(@w.o, q.features);
+            }
+            List<PictureId>:pictures = raw list_init::<PictureId>(0i64);
+            if (c.status.code == SvgError.None) { drop read_svg_pictures(@w.r.assets.pictures, c.words[0i64...c.words.count], @pictures); }
+            drop list_push(@w.drawings, Drawing{ words: move(c.words), pictures: move(pictures) });
+        },
+        (39i64) { relay (await close_surface(@w.r, w.surfaces[raw n64(b, a, 0i64)])); },
+        (*) { }
+    }
+    uint8[8]:head = [];
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { head[i] = ((w.o.n >> (8i64 * i)) & 255i64) =>! uint8; i = i + 1i64; }
+    discard(raw write_full(STDOUT, head[0i64...8i64]));
+    discard(raw write_full(STDOUT, w.o.bytes[0i64...w.o.n]));
+    pass NIL;
+};
+
+async func:run = NIL(string:name) {
+    FileBytes:file = raw load_file(name);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    World:w = World{ visual: 0i64, drawings: raw list_init::<Drawing>(1i64), svg: raw svg_player(), streams: raw list_init::<StreamId>(1i64), shaders: raw list_init::<ShaderId>(1i64), shown: raw list_init::<FrameBuffer>(8i64), r: raw scene_renderer(RendererPolicy.OnlyProcessor, DEFAULT_ASSET_LIMITS), s: raw new_scene(), surfaces: raw list_init::<SurfaceId>(2i64), pictures: raw list_init::<PictureId>(2i64),
+                     fonts: raw list_init::<FontId>(2i64), last: raw plain(0u32), o: raw out_make() };
+    int64:at = 0i64;
+    while (at + 16i64 <= b.len) decreases (b.len - at) {
+        int64:what = raw get64(b, at);
+        int64:n = raw get64(b, at + 8i64);
+        At:a = At{ n: at + 16i64, rest: 0i64, to: at + 16i64 + n };
+        if (!(raw build(@w, what, b, a))) { relay (await play(@w, what, b, a)); }
+        at = at + 16i64 + n;
+    }
+    relay (await end_renderer(@w.r));
+    pass NIL;
+};
+async func:main = int32(cstring[]:argv) {
+    if (argv.len < 2i64) { exit 2i32; }
+    Result<NIL>:r = await run(string_from_bytes(argv[1i64].ptr, argv[1i64].len));
+    exit (is (r.is_error) : 3i32 : 0i32);
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (DeadlineExceeded, ShapeNoSlot, ShapeStaleHandle, ShapeBadFont, ShapeTooLarge, ShapeBadRange) { exit 100i32; },
+        (EGpuUnsupported, EGpuLost, EGpuRefused, EGpuOutOfMemory, EVkUnsupported, EVkDeviceLost, EVkOutOfMemory, EVkFailed, EVkContextLost, EVkBadUse, EVkBadPipeline, EDriverSpawn, EDriverFault,
+         EDriverDeadline, EDriverProtocol, EDriverError, EBridgePoisoned, ERingFull, EShmCreate, EShmSeal, EShmMap, BadPath) { exit 101i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

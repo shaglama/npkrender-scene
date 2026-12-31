@@ -1,0 +1,26 @@
+mod:text_line;
+
+// Text for programs that have only labels: one line, one font, one direction. Paragraphs, and lines with several scripts, are for whoever cuts them into runs, which draw_glyphs takes one by one.
+use "../contracts/geometry.npk".{higher_of};
+use "../glyph/glyph_outline.npk".{units_of_font};
+use "../scene/scene_builder.npk".{RunGlyph};
+use "../../../npktext-shape/src/api/npktext_shape_api.npk".{ShapeSession, FontId, Direction, ShapeProps, ShapeOutcome, ClusterLevel, Feature, GlyphInfo, GlyphPos, NO_GLYPH, NO_POSITION, guess_script, shape, shape_output};
+
+// Shapes a line for a size in logical units with 6 fractional bits, and puts its glyphs behind those in `out`, for draw_glyphs. How wide it is comes back, in the same units. Fails like `shape` of npktext-shape.
+pub func:shape_line = int64(ShapeSession->:fonts, FontId:font, fixed uint8[]:utf8, int64:size, Direction:direction, List<RunGlyph>->:out) {
+    ShapeProps:p = ShapeProps{ dir: direction, script: raw guess_script(utf8), languages: [0u32, 0u32, 0u32], cluster_level: ClusterLevel.MonotoneGraphemes, flags: 0u32 };
+    Feature[1]:none = [];
+    ShapeOutcome:q = relay shape(fonts, font, utf8, 0i64, utf8.len, p, none[0i64...0i64]);
+    int64:units = raw higher_of(raw units_of_font(fonts, font.i), 1i64);
+    int64:x = 0i64;
+    int64:i = 0i64;
+    while (i < q.glyph_count) decreases (q.glyph_count - i) {
+        GlyphInfo[1]:glyph = [NO_GLYPH];
+        GlyphPos[1]:place = [NO_POSITION];
+        discard(raw shape_output(fonts, i, glyph[0i64...1i64], place[0i64...1i64]));
+        drop list_push(out, RunGlyph{ glyph: glyph[0i64].glyph_id, x: ((x + (place[0i64].x_offset => int64)) * size) / units, y: -(((place[0i64].y_offset => int64) * size) / units) });
+        x = x + (place[0i64].x_advance => int64);
+        i = i + 1i64;
+    }
+    pass (x * size) / units;
+};

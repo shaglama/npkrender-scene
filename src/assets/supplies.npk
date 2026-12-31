@@ -1,0 +1,43 @@
+mod:supplies;
+
+// Before a frame is drawn, everything that it takes from pages is put there: glyphs, outlines, pictures. Which pixels of which page go where is the same for both renderers.
+use "../contracts/geometry.npk".*;
+use "../contracts/scene.npk".*;
+use "./atlas.npk".*;
+use "./shape_cache.npk".*;
+use "../scene/outline_words.npk".{outline_bounds};
+use "../scene/frame_view.npk".*;
+
+// A part of a page, and where it goes, pixel by pixel. A command in a slot that only moves has it where it is without that slot, and one in a slot that does more where it is in the end.
+// `whole`: a part of a page that the renderer brings to the size and to the place that the command says. It goes from (x, y) to (w, h), in texels with 16 fractional bits; the first may be the larger one.
+#[derive(Copy)]
+pub struct:Blit = { int64:page; int64:from_x; int64:from_y; int64:w; int64:h; int64:x; int64:y; AtlasFormat:format; bool:whole; };
+
+pub fixed Blit:NO_BLIT = Blit{ page: -1i64, from_x: 0i64, from_y: 0i64, w: 0i64, h: 0i64, x: 0i64, y: 0i64, format: AtlasFormat.Cover, whole: false };
+
+pub struct:Supplies = {
+    List<Blit>:blits;
+    List<int64>:first;              // of each command, and one more: the blits of command i are those from first[i] to before first[i + 1]
+};
+pub func:no_supplies = Supplies() never fails { pass Supplies{ blits: raw list_init::<Blit>(64i64), first: raw list_init::<int64>(16i64) }; };
+
+pub func:put_blit = NIL(Supplies->:u, Atlas->:a, AtlasSpot:s, int64:x, int64:y) never fails {
+    drop list_push(@u.blits, Blit{ page: s.page, from_x: s.x, from_y: s.y, w: s.w, h: s.h, x: x, y: y, format: a.pages[s.page].format, whole: false });
+    pass NIL;
+};
+pub func:put_whole = NIL(Supplies->:u, int64:page, int64:x0, int64:y0, int64:x1, int64:y1) never fails {
+    drop list_push(@u.blits, Blit{ page: page, from_x: 0i64, from_y: 0i64, w: x1, h: y1, x: x0, y: y0, format: AtlasFormat.Colour, whole: true });
+    pass NIL;
+};
+
+// Where something can be seen, before a slot that only moves has moved it.
+pub func:moved_seen = PixelBox(PixelBox:seen, SlotNow:n) pure never fails { pass (is (raw only_moves(n.m)) : raw moved_box(seen, -(n.m.dx >> 16i64), -(n.m.dy >> 16i64)) : seen); };
+
+// The coverage of an outline. `m` brings its units to pixels, and `n` is where its slot is.
+pub func:supply_outline = NIL(ShapeCache->:shapes, Atlas->:a, fixed int32[]:words, uint64:key, bool:even_odd, Transform:m, SlotNow:n, PixelBox:seen, Supplies->:u) never fails {
+    Transform:all = m;
+    if (!(raw only_moves(n.m))) { all = raw affine_then(m, n.m); }
+    PlacedSpot:p = raw find_shape(shapes, a, words, key, even_odd, all, raw outline_bounds(words, all), raw moved_seen(seen, n));
+    if (p.seen) { drop put_blit(u, a, p.spot, p.x, p.y); }
+    pass NIL;
+};

@@ -1,0 +1,513 @@
+mod:color_glyph;
+
+// Glyphs in colours, of all four kinds that fonts have: layers of outlines (COLR 0), graphs of paint (COLR 1), drawings (SVG) and pictures (CBDT, sbix). Each is made once for a size, as pixels.
+use "../contracts/geometry.npk".*;
+use "../contracts/scene.npk".*;
+use "../assets/atlas.npk".*;
+use "../assets/keys.npk".{KEY_START, key_of_words};
+use "../assets/pictures.npk".*;
+use "../assets/shape_cache.npk".{PlacedSpot};
+use "../assets/small_canvas.npk".*;
+use "../scene/composites.npk".*;
+use "../scene/gradient_shapes.npk".*;
+use "../scene/outline_words.npk".*;
+use "../scene/scene_builder.npk".*;
+use "../scene/svg_scene.npk".*;
+use "./glyph_outline.npk".*;
+use "../../../npkimg/src/contracts/pixel_types.npk".{StrikeKind};
+use "../../../npksvg/src/contracts/compiled_ir.npk".{SvgInfo, SvgPaintSlot, SvgSlotKind, Section, section_count, svg_info, svg_slot};
+use "../../../npksvg/src/contracts/svg_types.npk".{SvgCompileOptions, SvgError, svg_options};
+use "../../../npksvg/src/lower/compile_svg.npk".{CompiledSvg, compile_svg_bytes};
+use "../../../npksvg/src/lower/scene_emitter.npk".{SvgThemeSource, SvgViewport, ThemeSlotPalette, bind_svg_theme};
+use "../../../npksvg/src/lower/text_image_hooks.npk".{NoHooks, no_hooks};
+use "../../../npktext-shape/src/contracts/errors.npk".*;
+use "../../../npktext-shape/src/contracts/handles.npk".{FaceId, FontId};
+use "../../../npktext-shape/src/contracts/outline_paint_sink.npk".{BitmapFormat, ColorKind, ColorPaintCmd, CompositeMode, EmbeddedBitmap, GradientExtend, PaintOp, paint_cmd};
+use "../../../npktext-shape/src/session/shape_session.npk".{ShapeSession, font_place};
+use "../../../npktext-shape/src/sfnt/color_emoji.npk".{face_bytes, glyph_bitmap, glyph_color_kind, glyph_paint, glyph_svg_document};
+use "../../../npktext-shape/src/api/npktext_shape_api.npk".{face_table, face_table_len};
+
+#[derive(Copy)]
+pub enum:ColorPartKind = {
+    Outline;                // it has no colours: its outline is what is drawn
+    Tinted;                 // it has only the colour of the text, and is drawn like any other glyph. The alpha of its pixels is its coverage
+    Own;                    // its pixels are always the same
+    Mixed;                  // the colour of the text is in them, too
+};
+#[derive(Copy)]
+pub struct:ColorPart = { ColorPartKind:kind; PixelBox:box; };       // where its pixels go, from the pixel of its origin. They are in `pixels` of its canvas
+
+// The colours that a drawing in a font may name: --color0 and so on, of the font's first palette.
+struct:FontColours = { uint32[64]:list; int64:count; };         // as many as a drawing can have variables
+impl:FontColours:SvgThemeSource = {
+    func:colour_of = int64(FontColours->:self, fixed uint8[]:name) never fails {
+        fixed uint8[]:begin = string_bytes("--color");
+        if ((name.len <= begin.len) || (name.len > begin.len + 5i64)) { pass -1i64; }
+        int64:i = 0i64;
+        int64:n = 0i64;
+        while (i < name.len) decreases (name.len - i) {
+            if (i < begin.len) { if (name[i] != begin[i]) { pass -1i64; } }
+            else { if ((name[i] < 48u8) || (name[i] > 57u8)) { pass -1i64; } n = (n * 10i64) + (name[i] => int64) - 48i64; }
+            i = i + 1i64;
+        }
+        if (n >= self.count) { pass -1i64; }
+        pass (self.list[n] => int64);
+    };
+};
+
+// A drawing that has been compiled, for the next size of the same glyph.
+struct:KeptDrawing = { int64:font; uint32:glyph; int64:used; bool:good; bool:text_colour; List<uint32>:asset; ThemeSlotPalette:palette; };
+fixed int64:MOST_DRAWINGS = 64i64;
+
+pub struct:ColorGlyphs = {
+    SmallCanvas:canvas;
+    Scene:scene;
+    Mixer:mixer;
+    Pictures:pictures;
+    SvgPlayer:player;
+    GlyphLines:lines;
+    List<ColorPaintCmd>:cmds;
+    List<Transform>:matrices;
+    List<bool>:clips;                   // whether each clip that is open is one of the scene, too
+    List<int64>:layers;                 // where each layer that is open begins, among the commands of the scene
+    List<SceneStop>:stops; List<SceneStop>:more_stops;
+    List<KeptDrawing>:drawings;
+    int64:clock;
+};
+pub func:color_glyphs = ColorGlyphs() never fails {
+    pass ColorGlyphs{ canvas: raw small_canvas(), scene: raw new_scene(), mixer: raw new_mixer(), pictures: raw new_pictures(134217728i64), player: raw svg_player(), lines: raw glyph_lines(),
+                      cmds: raw list_init::<ColorPaintCmd>(64i64), matrices: raw list_init::<Transform>(8i64), clips: raw list_init::<bool>(8i64), layers: raw list_init::<int64>(8i64),
+                      stops: raw list_init::<SceneStop>(8i64), more_stops: raw list_init::<SceneStop>(8i64), drawings: raw list_init::<KeptDrawing>(1i64), clock: 0i64 };
+};
+fixed int64:LARGEST_COLOURED = 2048i64;         // pixels in both directions: a glyph that is larger isn't seen
+
+// --- COLR
+
+fixed Transform:ONE_64TH = Transform{ xx: 67108864i64, yx: 0i64, xy: 0i64, yy: 67108864i64, dx: 0i64, dy: 0i64 };
+
+// A transform of the font, in which y goes up, for coordinates in which it goes down.
+func:transform_of = Transform(ColorPaintCmd->:c) never fails {
+    pass (raw good_affine(Transform{ xx: (c.v[0i64] => int64) << 16i64, yx: -((c.v[2i64] => int64) << 16i64), xy: -((c.v[1i64] => int64) << 16i64), yy: (c.v[3i64] => int64) << 16i64, dx: c.v[4i64] => int64, dy: -(c.v[5i64] => int64) }));
+};
+func:last_matrix = Transform(ColorGlyphs->:g) never fails { pass (is (g.matrices.count == 0i64) : AS_IT_IS : g.matrices[raw higher_of(g.matrices.count - 1i64, 0i64)]); };
+
+func:box_words = NIL(ColorGlyphs->:g, ColorPaintCmd->:c) never fails {
+    drop list_clear(@g.lines.words);
+    drop round_box_outline(@g.lines.words, BoxQ6{ x0: (c.v[0i64] => int64) >> 10i64, y0: -((c.v[3i64] => int64) >> 10i64), x1: (c.v[2i64] => int64) >> 10i64, y1: -((c.v[1i64] => int64) >> 10i64) }, SQUARE);
+    pass NIL;
+};
+
+func:colour_of_text = uint32(uint32:color) pure never fails { pass color; };
+func:times_alpha = uint32(uint32:c, int64:alpha) pure never fails {
+    int64:a = ((((c >> 24u32) => int64) * (raw between(alpha, 0i64, 16384i64))) + 8192i64) >> 14i64;
+    pass (c & 16777215u32) | ((a =>! uint32) << 24u32);
+};
+func:colour_of = uint32(ColorPaintCmd->:c, uint32:text) never fails {
+    uint32:v = is (c.foreground) : text : ((c.rgba >> 8u32) | (c.rgba << 24u32));
+    pass (raw times_alpha(v, c.alpha => int64));
+};
+func:extend_of = PaintExtend(GradientExtend:e) pure never fails { pass is (e == GradientExtend.Pad) : PaintExtend.Pad : (is (e == GradientExtend.Repeat) : PaintExtend.Repeat : PaintExtend.Reflect); };
+
+func:is_fill = bool(PaintOp:o) pure never fails { pass ((o == PaintOp.Solid) || (o == PaintOp.Linear) || (o == PaintOp.Radial) || (o == PaintOp.Sweep)); };
+
+// The paint of a command that fills. `m` brings font units to pixels.
+func:fill_of = Paint(ColorGlyphs->:g, int64:i, Transform:m, uint32:text) never fails {
+    ColorPaintCmd:c = g.cmds[i];
+    if (c.op == PaintOp.Solid) { pass (raw plain(raw colour_of(@c, text))); }
+    drop list_clear(@g.stops);
+    int64:k = 1i64;
+    while ((k <= (c.stops => int64)) && (i + k < g.cmds.count)) decreases ((c.stops => int64) + 1i64 - k) {
+        ColorPaintCmd:t = g.cmds[i + k];
+        drop list_push(@g.stops, SceneStop{ offset: t.offset => int64, color: raw colour_of(@t, text) });
+        k = k + 1i64;
+    }
+    if (g.stops.count == 0i64) { pass NO_PAINT; }
+    PaintExtend:e = raw extend_of(c.extend);
+    Stretch:q = raw stretch_stops(@g.stops, e);
+    if (!q.ok) { pass NO_PAINT; }
+    if (c.op == PaintOp.Sweep) {
+        // Angles are in half turns against the clock; here they go with it, and so the colours have to come from the other end
+        int64:begin = (c.v[2i64] => int64) / 2i64;
+        int64:turn = ((c.v[3i64] => int64) / 2i64) - begin;
+        int64:from = begin + (((turn * q.from) + 32768i64) >> 16i64);
+        int64:to = begin + (((turn * (q.from + q.span)) + 32768i64) >> 16i64);
+        drop turn_round(@g.stops);
+        pass (raw sweep_around(@g.scene, e, @g.stops, Spot{ x: c.v[0i64] => int64, y: -(c.v[1i64] => int64) }, 65536i64 - to, 65536i64 - from, m, false, @g.more_stops));
+    }
+    if (c.op == PaintOp.Linear) {
+        Spot:a = Spot{ x: c.v[0i64] => int64, y: -(c.v[1i64] => int64) };
+        int64:x1 = (c.v[2i64] => int64) - a.x;
+        int64:y1 = -(c.v[3i64] => int64) - a.y;
+        int64:x2 = (c.v[4i64] => int64) - a.x;
+        int64:y2 = -(c.v[5i64] => int64) - a.y;
+        // Colours are the same along the line from the first to the third point: the way across it is what counts
+        int128:across = ((x1 => int128) * (y2 => int128)) - ((y1 => int128) * (x2 => int128));
+        int128:square = ((x2 => int128) * (x2 => int128)) + ((y2 => int128) * (y2 => int128));
+        if ((across == 0i128) || (square == 0i128)) { pass NO_PAINT; }
+        Spot:b = Spot{ x: a.x + ((((across * (y2 => int128)) / square) =>! int64)), y: a.y - ((((across * (x2 => int128)) / square) =>! int64)) };
+        pass (raw linear_between(@g.scene, e, g.stops[0i64...g.stops.count], raw along(a, b, q.from), raw along(a, b, q.from + q.span), m, false));
+    }
+    Spot:a = Spot{ x: c.v[0i64] => int64, y: -(c.v[1i64] => int64) };
+    Spot:b = Spot{ x: c.v[3i64] => int64, y: -(c.v[4i64] => int64) };
+    int64:ra = c.v[2i64] => int64;
+    int64:rb = c.v[5i64] => int64;
+    Spot:r = Spot{ x: ra, y: 0i64 };
+    Spot:t = Spot{ x: rb, y: 0i64 };
+    pass (raw radial_between(@g.scene, e, @g.stops, raw along(a, b, q.from), (raw along(r, t, q.from)).x, raw along(a, b, q.from + q.span), (raw along(r, t, q.from + q.span)).x, m, false));
+};
+
+// The pixels that a glyph touches. `base` brings font units to pixels.
+func:paint_box = PixelBox(ColorGlyphs->:g, ShapeSession->:fonts, int64:font, Transform:base) never fails {
+    PixelBox:all = NOWHERE;
+    drop list_clear(@g.matrices);
+    int64:depth = 0i64;
+    int64:i = 0i64;
+    while (i < g.cmds.count) decreases (g.cmds.count - i) {
+        ColorPaintCmd:c = g.cmds[i];
+        i = i + 1i64;
+        Transform:m = raw last_matrix(g);
+        pick (c.op) {
+            (PaintOp.PushTransform) { drop list_push(@g.matrices, raw affine_then(raw transform_of(@c), m)); },
+            (PaintOp.PopTransform) { drop list_truncate(@g.matrices, raw higher_of(g.matrices.count - 1i64, 0i64)); },
+            (PaintOp.PushClipGlyph, PaintOp.PushClipBox) {
+                if (depth == 0i64) {
+                    if (c.op == PaintOp.PushClipBox) { drop box_words(g, @c); } else { discard(raw read_outline(fonts, font, c.glyph_id, @g.lines)); }
+                    all = raw joined_box(all, raw outline_bounds(g.lines.words[0i64...g.lines.words.count], raw affine_then(raw affine_then(ONE_64TH, m), base)));
+                }
+                depth = depth + 1i64;
+            },
+            (PaintOp.PopClip) { depth = depth - 1i64; },
+            (*) { }
+        }
+    }
+    pass all;
+};
+
+// When the outline of command i is only filled, the command that fills it; and behind which one all of it is over.
+#[derive(Copy)]
+struct:FilledOutline = { int64:fill; int64:next; Transform:m; };
+func:filled_outline = FilledOutline(ColorGlyphs->:g, int64:i, Transform:m) never fails {
+    FilledOutline:none = FilledOutline{ fill: -1i64, next: 0i64, m: m };
+    FilledOutline:r = none;
+    int64:j = i + 1i64;
+    int64:opened = 0i64;
+    while (j < g.cmds.count) decreases (g.cmds.count - j) {
+        ColorPaintCmd:c = g.cmds[j];
+        if (c.op != PaintOp.PushTransform) { break; }
+        r.m = raw affine_then(raw transform_of(@c), r.m);
+        opened = opened + 1i64;
+        j = j + 1i64;
+    }
+    if (j >= g.cmds.count) { pass none; }
+    if (!(raw is_fill(g.cmds[j].op))) { pass none; }
+    r.fill = j;
+    j = j + 1i64 + (is (g.cmds[j].op == PaintOp.Solid) : 0i64 : (g.cmds[j].stops => int64));
+    while ((j < g.cmds.count) && (opened > 0i64)) decreases (g.cmds.count - j) { if (g.cmds[j].op != PaintOp.PopTransform) { pass none; } opened = opened - 1i64; j = j + 1i64; }
+    if (j >= g.cmds.count) { pass none; }
+    if (g.cmds[j].op != PaintOp.PopClip) { pass none; }
+    r.next = j + 1i64;
+    pass r;
+};
+
+func:mix_of = Mix(CompositeMode:m) pure never fails {
+    pick (m) {
+        (CompositeMode.Src) { pass Mix.Source; }, (CompositeMode.Dest) { pass Mix.Backdrop; }, (CompositeMode.DestOver) { pass Mix.Under; }, (CompositeMode.SrcIn) { pass Mix.SourceIn; },
+        (CompositeMode.DestIn) { pass Mix.BackdropIn; }, (CompositeMode.SrcOut) { pass Mix.SourceOut; }, (CompositeMode.DestOut) { pass Mix.BackdropOut; }, (CompositeMode.SrcAtop) { pass Mix.SourceAtop; },
+        (CompositeMode.DestAtop) { pass Mix.BackdropAtop; }, (CompositeMode.Xor) { pass Mix.Either; }, (*) { pass Mix.Nothing; }
+    }
+};
+// Whether scenes have it themselves, and how.
+#[derive(Copy)]
+struct:OwnBlend = { bool:there; Blend:blend; };
+func:blend_of = OwnBlend(CompositeMode:m) pure never fails {
+    pick (m) {
+        (CompositeMode.SrcOver) { pass OwnBlend{ there: true, blend: Blend.Over }; }, (CompositeMode.Plus) { pass OwnBlend{ there: true, blend: Blend.Plus }; }, (CompositeMode.Screen) { pass OwnBlend{ there: true, blend: Blend.Screen }; },
+        (CompositeMode.Overlay) { pass OwnBlend{ there: true, blend: Blend.Overlay }; }, (CompositeMode.Darken) { pass OwnBlend{ there: true, blend: Blend.Darken }; },
+        (CompositeMode.Lighten) { pass OwnBlend{ there: true, blend: Blend.Lighten }; }, (CompositeMode.ColorDodge) { pass OwnBlend{ there: true, blend: Blend.ColorDodge }; },
+        (CompositeMode.ColorBurn) { pass OwnBlend{ there: true, blend: Blend.ColorBurn }; }, (CompositeMode.HardLight) { pass OwnBlend{ there: true, blend: Blend.HardLight }; },
+        (CompositeMode.SoftLight) { pass OwnBlend{ there: true, blend: Blend.SoftLight }; }, (CompositeMode.Difference) { pass OwnBlend{ there: true, blend: Blend.Difference }; },
+        (CompositeMode.Exclusion) { pass OwnBlend{ there: true, blend: Blend.Exclusion }; }, (CompositeMode.Multiply) { pass OwnBlend{ there: true, blend: Blend.Multiply }; },
+        (CompositeMode.HslHue) { pass OwnBlend{ there: true, blend: Blend.Hue }; }, (CompositeMode.HslSaturation) { pass OwnBlend{ there: true, blend: Blend.Saturation }; },
+        (CompositeMode.HslColor) { pass OwnBlend{ there: true, blend: Blend.Color }; }, (CompositeMode.HslLuminosity) { pass OwnBlend{ there: true, blend: Blend.Luminosity }; },
+        (*) { pass OwnBlend{ there: false, blend: Blend.Over }; }
+    }
+};
+
+// Puts the commands of a glyph into the scene, which is as large as the glyph. `base` brings font units to its pixels.
+func:play_paint = NIL(ColorGlyphs->:g, ShapeSession->:fonts, int64:font, Transform:base, uint32:text) never fails {
+    drop list_clear(@g.matrices);
+    drop list_clear(@g.clips);
+    drop list_clear(@g.layers);
+    BoxQ6:everything = BoxQ6{ x0: 0i64, y0: 0i64, x1: g.scene.width << 6i64, y1: g.scene.height << 6i64 };
+    int64:i = 0i64;
+    while (i < g.cmds.count) decreases (g.cmds.count - i) {
+        ColorPaintCmd:c = g.cmds[i];
+        int64:here = i;
+        i = i + 1i64;
+        Transform:m = raw last_matrix(g);
+        pick (c.op) {
+            (PaintOp.PushTransform) { drop list_push(@g.matrices, raw affine_then(raw transform_of(@c), m)); },
+            (PaintOp.PopTransform) { drop list_truncate(@g.matrices, raw higher_of(g.matrices.count - 1i64, 0i64)); },
+            (PaintOp.PushClipGlyph) {
+                discard(raw read_outline(fonts, font, c.glyph_id, @g.lines));
+                Transform:to = raw affine_then(raw affine_then(ONE_64TH, m), base);
+                FilledOutline:f = raw filled_outline(g, here, m);
+                if (f.fill >= 0i64) {
+                    Paint:p = raw fill_of(g, f.fill, raw affine_then(f.m, base), text);
+                    drop draw_shape_px(@g.scene, g.lines.words[0i64...g.lines.words.count], to, false, p);
+                    i = f.next;
+                }
+                else {
+                    drop open_shape_clip_px(@g.scene, g.lines.words[0i64...g.lines.words.count], to, false);
+                    drop list_push(@g.clips, true);
+                }
+            },
+            (PaintOp.PushClipBox) {
+                // The one around all of a glyph says how large it is: the scene is no larger
+                bool:cuts = (g.clips.count > 0i64);
+                if (cuts) { drop box_words(g, @c); drop open_shape_clip_px(@g.scene, g.lines.words[0i64...g.lines.words.count], raw affine_then(raw affine_then(ONE_64TH, m), base), false); }
+                drop list_push(@g.clips, cuts);
+            },
+            (PaintOp.PopClip) { if (g.clips.count > 0i64) { if (raw list_get(@g.clips, g.clips.count - 1i64)) { drop close_clip(@g.scene); } drop list_truncate(@g.clips, g.clips.count - 1i64); } },
+            (PaintOp.PushLayer) { drop list_push(@g.layers, g.scene.cmds.count); drop open_layer(@g.scene, PLAIN_LAYER); },
+            (PaintOp.PopLayer) {
+                if (g.layers.count == 0i64) { continue; }
+                int64:at = g.layers[g.layers.count - 1i64];
+                drop list_truncate(@g.layers, g.layers.count - 1i64);
+                drop close_layer(@g.scene);
+                if (at >= g.scene.cmds.count) { continue; }
+                OwnBlend:b = raw blend_of(c.mode);
+                if (b.there) { g.scene.cmds[at].blend = b.blend; continue; }
+                discard(raw mix_last_layer(@g.scene, @g.mixer, is (g.layers.count == 0i64) : -1i64 : g.layers[raw higher_of(g.layers.count - 1i64, 0i64)], at, raw mix_of(c.mode)));
+            },
+            (PaintOp.Stop) { },
+            (*) {
+                Paint:p = raw fill_of(g, here, raw affine_then(m, base), text);
+                drop draw_quad(@g.scene, everything, QuadStyle{ fill: p, radii: SQUARE, border: NO_EDGES, border_color: 0u32 });
+            }
+        }
+    }
+    pass NIL;
+};
+
+// Reads the paint of a glyph into g.cmds. False when it has none.
+func:read_paint = bool(ColorGlyphs->:g, ShapeSession->:fonts, int64:font, uint32:glyph) never fails {
+    int64:n = 0i64;
+    int64:tries = 2i64;
+    while (tries > 0i64) decreases tries {
+        tries = tries - 1i64;
+        Result<int64>:r = glyph_paint(fonts, FontId{ i: font }, glyph, 0u16, g.cmds[0i64...g.cmds.count]);
+        n = r ?| 0i64;
+        if (n <= g.cmds.count) { break; }
+        while (g.cmds.count < n) decreases (n - g.cmds.count) { drop list_push(@g.cmds, raw paint_cmd(PaintOp.PopClip)); }
+    }
+    drop list_truncate(@g.cmds, raw lower_of(n, g.cmds.count));
+    pass (n > 0i64);
+};
+// Whether a glyph has the colour of the text, and others.
+#[derive(Copy)]
+struct:Colouring = { bool:text; bool:own; };
+func:colouring = Colouring(ColorGlyphs->:g) never fails {
+    Colouring:r = Colouring{ text: false, own: false };
+    int64:i = 0i64;
+    while (i < g.cmds.count) decreases (g.cmds.count - i) {
+        if ((g.cmds[i].op == PaintOp.Solid) || (g.cmds[i].op == PaintOp.Stop)) { if (g.cmds[i].foreground) { r.text = true; } else { r.own = true; } }
+        i = i + 1i64;
+    }
+    pass r;
+};
+
+func:too_large = bool(PixelBox:b) pure never fails { pass ((raw is_nowhere(b)) || (b.x1 - b.x0 > LARGEST_COLOURED) || (b.y1 - b.y0 > LARGEST_COLOURED)); };
+func:begin_glyph = NIL(ColorGlyphs->:g, PixelBox:b) never fails { drop begin_scene(@g.scene, b.x1 - b.x0, b.y1 - b.y0, 120i64, 0u32); pass NIL; };
+
+func:draw_paint = ColorPart(ColorGlyphs->:g, ShapeSession->:fonts, uint32:glyph, int64:font, int64:size, int64:units, int64:part, uint32:text) never fails {
+    ColorPart:none = ColorPart{ kind: ColorPartKind.Outline, box: NOWHERE };
+    if (!(raw read_paint(g, fonts, font, glyph))) { pass none; }
+    Colouring:c = raw colouring(g);
+    int64:k = ((size << 26i64) + (units / 2i64)) / units;
+    Transform:base = Transform{ xx: k, yx: 0i64, xy: 0i64, yy: k, dx: part << 14i64, dy: 0i64 };
+    PixelBox:b = raw paint_box(g, fonts, font, base);
+    ColorPartKind:kind = is (!c.text) : ColorPartKind.Own : (is (c.own) : ColorPartKind.Mixed : ColorPartKind.Tinted);
+    if (raw too_large(b)) { pass ColorPart{ kind: kind, box: NOWHERE }; }
+    drop begin_glyph(g, b);
+    base.dx = base.dx - (b.x0 << 16i64);
+    base.dy = 0i64 - (b.y0 << 16i64);
+    drop play_paint(g, fonts, font, base, is (c.own) : text : 4294967295u32);
+    if (!(raw draw_small(@g.canvas, @g.scene))) { b = NOWHERE; }
+    pass ColorPart{ kind: kind, box: b };
+};
+
+// --- SVG
+
+func:font_colours = FontColours(ShapeSession->:fonts, FaceId:face) never fails {
+    FontColours:r = FontColours{ list: [], count: 0i64 };
+    uint32:tag = 1129333068u32;                             // CPAL
+    Result<int64>:size = face_table_len(fonts, face, tag);
+    int64:n = raw between(size ?| 0i64, 0i64, 1048576i64);
+    if (n < 14i64) { pass r; }
+    buffer:t = buffer_new(n);
+    Result<int64>:got = face_table(fonts, face, tag, 0i64, t[0i64...n]);
+    if ((got ?| 0i64) != n) { pass r; }
+    int64:entries = ((t[2i64] => int64) << 8i64) | (t[3i64] => int64);
+    int64:from = ((t[8i64] => int64) << 24i64) | ((t[9i64] => int64) << 16i64) | ((t[10i64] => int64) << 8i64) | (t[11i64] => int64);
+    int64:first = ((t[12i64] => int64) << 8i64) | (t[13i64] => int64);
+    int64:i = 0i64;
+    while ((i < entries) && (i < 64i64)) decreases (entries - i) {
+        int64:at = from + (4i64 * (first + i));
+        if (at + 4i64 > n) { break; }
+        r.list[i] = (t[at] => uint32) | ((t[at + 1i64] => uint32) << 8u32) | ((t[at + 2i64] => uint32) << 16u32) | ((t[at + 3i64] => uint32) << 24u32);
+        i = i + 1i64;
+        r.count = i;
+    }
+    pass r;
+};
+func:number_text = string(string:before, uint32:n) never fails {
+    uint8[10]:digits = [];
+    int64:i = 10i64;
+    uint32:v = n;
+    while (i > 0i64) decreases i { i = i - 1i64; digits[i] = ((v % 10u32) =>! uint8) + 48u8; v = v / 10u32; if (v == 0u32) { break; } }
+    uint8[]:tail = digits[i...10i64];
+    pass (string_concat(before, string_from_bytes(tail.ptr, tail.len)));
+};
+
+func:compile_drawing = KeptDrawing(ShapeSession->:fonts, FaceId:face, int64:font, uint32:glyph, int64:units) never fails {
+    KeptDrawing:d = KeptDrawing{ font: font, glyph: glyph, used: 0i64, good: false, text_colour: false, asset: raw list_init::<uint32>(1i64), palette: ThemeSlotPalette{ current_color: 0u32, colours: [], bound: 0u64 } };
+    uint8[1]:none = [];
+    Result<int64>:size = glyph_svg_document(fonts, face, glyph, none[0i64...0i64]);
+    int64:n = size ?| 0i64;
+    if ((n < 1i64) || (n > 67108864i64)) { pass d; }
+    buffer:text = buffer_new(n);
+    Result<int64>:got = glyph_svg_document(fonts, face, glyph, text[0i64...n]);
+    if ((got ?| 0i64) != n) { pass d; }
+    SvgCompileOptions:o = raw svg_options();
+    o.root_id = raw number_text("glyph", glyph);
+    o.em_square = units;
+    NoHooks:h = raw no_hooks();
+    CompiledSvg:c = raw compile_svg_bytes(text[0i64...n], @o, @h);
+    if (c.status.code != SvgError.None) { pass d; }
+    d.good = true;
+    FontColours:colours = raw font_colours(fonts, face);
+    d.palette = raw bind_svg_theme(c.words[0i64...c.words.count], @colours, 4278190080u32);
+    int64:i = raw section_count(c.words[0i64...c.words.count], Section.Slots);
+    while (i > 0i64) decreases i { i = i - 1i64; SvgPaintSlot:t = raw svg_slot(c.words[0i64...c.words.count], i); if (t.kind == SvgSlotKind.CurrentColor) { d.text_colour = true; } }
+    d.asset = move(c.words);
+    pass d;
+};
+// The place of a glyph's drawing among those that are kept.
+func:find_drawing = int64(ColorGlyphs->:g, ShapeSession->:fonts, FaceId:face, int64:font, uint32:glyph, int64:units) never fails {
+    g.clock = g.clock + 1i64;
+    int64:oldest = 0i64;
+    int64:i = 0i64;
+    while (i < g.drawings.count) decreases (g.drawings.count - i) {
+        if ((g.drawings[i].font == font) && (g.drawings[i].glyph == glyph)) { g.drawings[i].used = g.clock; pass i; }
+        if (g.drawings[i].used < g.drawings[oldest].used) { oldest = i; }
+        i = i + 1i64;
+    }
+    KeptDrawing:d = raw compile_drawing(fonts, face, font, glyph, units);
+    d.used = g.clock;
+    if (g.drawings.count < MOST_DRAWINGS) { drop list_push(@g.drawings, move(d)); pass g.drawings.count - 1i64; }
+    g.drawings[oldest] = move(d);
+    pass oldest;
+};
+
+func:draw_drawing = ColorPart(ColorGlyphs->:g, ShapeSession->:fonts, FaceId:face, uint32:glyph, int64:font, int64:size, int64:units, int64:part, uint32:text) never fails {
+    int64:i = raw find_drawing(g, fonts, face, font, glyph, units);
+    if (!g.drawings[i].good) { pass ColorPart{ kind: ColorPartKind.Outline, box: NOWHERE }; }
+    ColorPart:r = ColorPart{ kind: is (g.drawings[i].text_colour) : ColorPartKind.Mixed : ColorPartKind.Own, box: NOWHERE };
+    int64:n = g.drawings[i].asset.count;
+    SvgInfo:q = raw svg_info(g.drawings[i].asset[0i64...n]);
+    // It stands in a square of the size of an em, whose upper left corner is the origin of the glyph: what is above the line is outside. Sizes have 24 fractional bits
+    int64:scale = ((size << 26i64) + (units / 2i64)) / units;             // 64ths of a pixel for a unit, with 26
+    SvgViewport:v = SvgViewport{ x: 16i64 * part, y: 0i64, w: raw scaled(q.width, scale), h: raw scaled(q.height, scale), scale_120: 120i64 };
+    // How large it is shows only when it has been put somewhere: into a scene without an end
+    drop begin_scene(@g.scene, 32768i64, 32768i64, 120i64, 0u32);
+    g.scene.clips[0i64].box = EVERYWHERE;
+    ThemeSlotPalette:palette = g.drawings[i].palette;
+    palette.current_color = text;
+    PictureId[1]:none = [];
+    if (!(raw draw_svg_px(@g.player, @g.scene, g.drawings[i].asset[0i64...n], v, palette, none[0i64...0i64]))) { pass r; }
+    PixelBox:b = NOWHERE;
+    int64:k = 0i64;
+    while (k < g.scene.cmds.count) decreases (g.scene.cmds.count - k) { if (g.scene.cmds[k].kind == SceneKind.Shape) { b = raw joined_box(b, g.scene.cmds[k].bounds); } k = k + 1i64; }
+    if (raw too_large(b)) { pass r; }
+    drop begin_glyph(g, b);
+    v.x = v.x - (b.x0 << 6i64);
+    v.y = v.y - (b.y0 << 6i64);
+    if (!(raw draw_svg_px(@g.player, @g.scene, g.drawings[i].asset[0i64...n], v, palette, none[0i64...0i64]))) { pass r; }
+    if (!(raw draw_small(@g.canvas, @g.scene))) { pass r; }
+    r.box = b;
+    pass r;
+};
+func:scaled = int64(int64:v, int64:scale) pure never fails { pass ((((v => int128) * (scale => int128)) + 562949953421312i128) >> 50i128) =>! int64; };
+
+// --- Pictures
+
+func:draw_strike = ColorPart(ColorGlyphs->:g, ShapeSession->:fonts, FaceId:face, uint32:glyph, int64:size) never fails {
+    ColorPart:none = ColorPart{ kind: ColorPartKind.Outline, box: NOWHERE };
+    Result<EmbeddedBitmap>:found = glyph_bitmap(fonts, face, glyph, ((size + 63i64) >> 6i64) =>! int32);
+    if (found.is_error) { pass none; }
+    EmbeddedBitmap:e = found.value;
+    int64:n = e.byte_hi - e.byte_lo;
+    if ((n < 1i64) || (e.ppem < 1i32) || (e.format == BitmapFormat.Other)) { pass none; }
+    buffer:file = buffer_new(n);
+    Result<int64>:got = face_bytes(fonts, face, e.byte_lo, e.byte_hi, file[0i64...n]);
+    if ((got ?| 0i64) != n) { pass none; }
+    PictureId:p = raw read_strike(@g.pictures, is (e.format == BitmapFormat.Png) : StrikeKind.Png : (is (e.format == BitmapFormat.Jpeg) : StrikeKind.Jpeg : StrikeKind.Tiff), file[0i64...n]);
+    PictureInfo:q = raw picture_info(@g.pictures, p);
+    if (!q.there) { pass none; }
+    ColorPart:r = ColorPart{ kind: ColorPartKind.Own, box: NOWHERE };
+    // In 64ths of a pixel for a pixel of the picture
+    int64:ppem = e.ppem => int64;
+    int64:w = raw higher_of(((q.width * size) + (32i64 * ppem)) / (64i64 * ppem), 1i64);
+    int64:h = raw higher_of(((q.height * size) + (32i64 * ppem)) / (64i64 * ppem), 1i64);
+    int64:left = raw floored((-(e.origin_x => int64) * size) + (32i64 * ppem), 64i64 * ppem);
+    int64:bottom = raw floored(((e.origin_y => int64) * size) + (32i64 * ppem), 64i64 * ppem);
+    PixelBox:b = PixelBox{ x0: left, y0: bottom - h, x1: left + w, y1: bottom };
+    if (!(raw too_large(b))) {
+        drop next_atlas_frame(@g.canvas.atlas);
+        PixelBox:own = PixelBox{ x0: 0i64, y0: 0i64, x1: w, y1: h };
+        PlacedSpot:s = raw find_picture(@g.pictures, @g.canvas.atlas, PictureWish{ picture: p, from_x0: 0i64, from_y0: 0i64, from_x1: 0i64, from_y1: 0i64, smooth: true, cover: false }, own, own);
+        if (s.seen) { drop copy_spot(@g.canvas.atlas, s.spot, @g.canvas.pixels); r.box = b; }
+    }
+    drop drop_picture(@g.pictures, p);
+    pass r;
+};
+func:floored = int64(int64:a, int64:b) pure never fails { int64:q = a / b; pass is ((a % b) < 0i64) : q - 1i64 : q; };
+func:copy_spot = NIL(Atlas->:a, AtlasSpot:s, List<uint32>->:out) never fails {
+    drop list_clear(out);
+    int64:y = 0i64;
+    while (y < s.h) decreases (s.h - y) {
+        int64:at = 4i64 * (((s.y + y) * a.pages[s.page].width) + s.x);
+        int64:x = 0i64;
+        while (x < s.w) decreases (s.w - x) {
+            drop list_push(out, (a.pages[s.page].bytes[at] => uint32) | ((a.pages[s.page].bytes[at + 1i64] => uint32) << 8u32) | ((a.pages[s.page].bytes[at + 2i64] => uint32) << 16u32) | ((a.pages[s.page].bytes[at + 3i64] => uint32) << 24u32));
+            at = at + 4i64;
+            x = x + 1i64;
+        }
+        y = y + 1i64;
+    }
+    pass NIL;
+};
+
+pub func:is_color_glyph = bool(ShapeSession->:fonts, int64:font, uint32:glyph) never fails {
+    int64:k = raw font_place(fonts, FontId{ i: font });
+    if (k == 0i64) { pass false; }
+    Result<ColorKind>:r = glyph_color_kind(fonts, fonts.faces[fonts.fonts[k].face].id, glyph);
+    pick (r ?| ColorKind.Plain) { (ColorKind.ColrV0, ColorKind.ColrV1, ColorKind.Svg, ColorKind.Bitmap) { pass true; }, (*) { pass false; } }
+};
+
+// Draws a glyph that has colours. `part` is how many quarters of a pixel its origin is behind the beginning of its pixel, and `text` the colour of the text.
+pub func:draw_color_glyph = ColorPart(ColorGlyphs->:g, ShapeSession->:fonts, uint32:glyph, int64:font, int64:size, int64:part, uint32:text) never fails {
+    ColorPart:none = ColorPart{ kind: ColorPartKind.Outline, box: NOWHERE };
+    int64:k = raw font_place(fonts, FontId{ i: font });
+    if (k == 0i64) { pass none; }
+    FaceId:face = fonts.faces[fonts.fonts[k].face].id;
+    int64:units = raw between(fonts.faces[fonts.fonts[k].face].units_per_em, 16i64, 16384i64);
+    Result<ColorKind>:r = glyph_color_kind(fonts, face, glyph);
+    pick (r ?| ColorKind.Plain) {
+        (ColorKind.ColrV0, ColorKind.ColrV1) { pass (raw draw_paint(g, fonts, glyph, font, size, units, part, text)); },
+        (ColorKind.Svg) { pass (raw draw_drawing(g, fonts, face, glyph, font, size, units, part, text)); },
+        (ColorKind.Bitmap) { pass (raw draw_strike(g, fonts, face, glyph, size)); },
+        (*) { pass none; }
+    }
+};

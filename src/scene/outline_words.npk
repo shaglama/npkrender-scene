@@ -1,0 +1,142 @@
+mod:outline_words;
+
+// Outlines that are made here, and what outlines in general need: see OUT_MOVE and the others in contracts/scene.npk.
+use "../contracts/geometry.npk".*;
+use "../contracts/scene.npk".{OUT_MOVE, OUT_LINE, OUT_QUAD, OUT_CUBIC, OUT_CLOSE};
+
+pub fixed Transform:IN_64THS = Transform{ xx: 67108864i64, yx: 0i64, xy: 0i64, yy: 67108864i64, dx: 0i64, dy: 0i64 };     // for coordinates that have 6 fractional bits already
+pub fixed Transform:UNITS = AS_IT_IS;
+
+pub func:put_move = NIL(List<int32>->:o, int64:x, int64:y) never fails { drop list_push(o, OUT_MOVE); drop put_point(o, x, y); pass NIL; };
+pub func:put_line = NIL(List<int32>->:o, int64:x, int64:y) never fails { drop list_push(o, OUT_LINE); drop put_point(o, x, y); pass NIL; };
+pub func:put_quad = NIL(List<int32>->:o, int64:x1, int64:y1, int64:x, int64:y) never fails { drop list_push(o, OUT_QUAD); drop put_point(o, x1, y1); drop put_point(o, x, y); pass NIL; };
+pub func:put_cubic = NIL(List<int32>->:o, int64:x1, int64:y1, int64:x2, int64:y2, int64:x, int64:y) never fails {
+    drop list_push(o, OUT_CUBIC);
+    drop put_point(o, x1, y1);
+    drop put_point(o, x2, y2);
+    drop put_point(o, x, y);
+    pass NIL;
+};
+pub func:put_close = NIL(List<int32>->:o) never fails { drop list_push(o, OUT_CLOSE); pass NIL; };
+func:in_32 = int32(int64:v) pure never fails { pass ((raw between(v, -2147483647i64, 2147483647i64)) =>! int32); };
+func:put_point = NIL(List<int32>->:o, int64:x, int64:y) never fails { drop list_push(o, raw in_32(x)); drop list_push(o, raw in_32(y)); pass NIL; };
+
+// How many numbers follow a command, or -1 for one that there isn't.
+pub func:points_after = int64(int32:op) pure never fails {
+    pick (op) {
+        (OUT_MOVE, OUT_LINE) { pass 2i64; },
+        (OUT_QUAD) { pass 4i64; },
+        (OUT_CUBIC) { pass 6i64; },
+        (OUT_CLOSE) { pass 0i64; },
+        (*) { pass -1i64; }
+    }
+};
+
+// The pixels that an outline can touch after a matrix: those of its points, which its curves never leave.
+pub func:outline_bounds = PixelBox(fixed int32[]:o, Transform:m) never fails {
+    int64:x0 = 0i64;
+    int64:y0 = 0i64;
+    int64:x1 = 0i64;
+    int64:y1 = 0i64;
+    bool:begun = false;
+    int64:i = 0i64;
+    while (i < o.len) decreases (o.len - i) {
+        int64:n = raw points_after(o[i]);
+        i = i + 1i64;
+        if ((n < 0i64) || (i + n > o.len)) { pass NOWHERE; }
+        int64:k = 0i64;
+        while (k < n) decreases (n - k) {
+            PointQ6:p = raw affine_point(m, o[i + k] => int64, o[i + k + 1i64] => int64, 0i64);
+            if (!begun) { x0 = p.x; x1 = p.x; y0 = p.y; y1 = p.y; begun = true; }
+            x0 = raw lower_of(x0, p.x);
+            y0 = raw lower_of(y0, p.y);
+            x1 = raw higher_of(x1, p.x);
+            y1 = raw higher_of(y1, p.y);
+            k = k + 2i64;
+        }
+        i = i + n;
+    }
+    pass (raw pixels_around(BoxQ6{ x0: x0, y0: y0, x1: x1, y1: y1 }));
+};
+
+// A rectangle with corners, clockwise. Corners that don't fit are made smaller, each alone, as the renderers do it.
+pub func:round_box_outline = NIL(List<int32>->:o, BoxQ6:b, Corners:radii) never fails {
+    if ((b.x0 >= b.x1) || (b.y0 >= b.y1)) { pass NIL; }
+    int64:half = (raw lower_of(b.x1 - b.x0, b.y1 - b.y0)) / 2i64;
+    int64:tl = raw between(radii.top_left, 0i64, half);
+    int64:tr = raw between(radii.top_right, 0i64, half);
+    int64:br = raw between(radii.bottom_right, 0i64, half);
+    int64:bl = raw between(radii.bottom_left, 0i64, half);
+    drop put_move(o, b.x0 + tl, b.y0);
+    drop put_line(o, b.x1 - tr, b.y0);
+    if (tr > 0i64) { drop put_cubic(o, b.x1 - (raw rest_of(tr)), b.y0, b.x1, b.y0 + (raw rest_of(tr)), b.x1, b.y0 + tr); }
+    drop put_line(o, b.x1, b.y1 - br);
+    if (br > 0i64) { drop put_cubic(o, b.x1, b.y1 - (raw rest_of(br)), b.x1 - (raw rest_of(br)), b.y1, b.x1 - br, b.y1); }
+    drop put_line(o, b.x0 + bl, b.y1);
+    if (bl > 0i64) { drop put_cubic(o, b.x0 + (raw rest_of(bl)), b.y1, b.x0, b.y1 - (raw rest_of(bl)), b.x0, b.y1 - bl); }
+    drop put_line(o, b.x0, b.y0 + tl);
+    if (tl > 0i64) { drop put_cubic(o, b.x0, b.y0 + (raw rest_of(tl)), b.x0 + (raw rest_of(tl)), b.y0, b.x0 + tl, b.y0); }
+    drop put_close(o);
+    pass NIL;
+};
+// What is left of a radius beside the points that a quarter of a circle bends to: 1 - 0.5522847
+func:rest_of = int64(int64:r) pure never fails { pass ((r * 29342i64) + 32768i64) >> 16i64; };
+
+// --- Lines under text, from the pixel `from` to `to`, whose upper edge is `top`, and which are `h` pixels high
+
+pub fixed int64:MOST_PARTS = 4096i64;       // of one line
+
+pub func:dashes_outline = NIL(List<int32>->:o, int64:from, int64:to, int64:top, int64:h) never fails {
+    int64:x = from;
+    int64:n = 0i64;
+    while ((x < to) && (n < MOST_PARTS)) decreases (MOST_PARTS - n) {
+        int64:e = raw lower_of(x + (3i64 * h), to);
+        drop put_move(o, x << 6i64, top << 6i64);
+        drop put_line(o, e << 6i64, top << 6i64);
+        drop put_line(o, e << 6i64, (top + h) << 6i64);
+        drop put_line(o, x << 6i64, (top + h) << 6i64);
+        drop put_close(o);
+        x = x + (5i64 * h);
+        n = n + 1i64;
+    }
+    pass NIL;
+};
+pub func:dots_outline = NIL(List<int32>->:o, int64:from, int64:to, int64:top, int64:h) never fails {
+    int64:x = from;
+    int64:n = 0i64;
+    while ((x + h <= to) && (n < MOST_PARTS)) decreases (MOST_PARTS - n) {
+        // A dot of one or two pixels is a square
+        drop round_box_outline(o, BoxQ6{ x0: x << 6i64, y0: top << 6i64, x1: (x + h) << 6i64, y1: (top + h) << 6i64 }, raw all_corners(is (h < 3i64) : 0i64 : h << 5i64));
+        x = x + (2i64 * h);
+        n = n + 1i64;
+    }
+    pass NIL;
+};
+// The line under a word with a mistake: a band of `h` pixels that goes up and down by twice that, in waves of six.
+pub func:wave_outline = NIL(List<int32>->:o, int64:from, int64:to, int64:top, int64:h) never fails {
+    int64:step = 3i64 * h;                  // half a wave
+    int64:n = raw lower_of((to - from + step - 1i64) / step, MOST_PARTS);
+    if (n < 1i64) { pass NIL; }
+    int64:swing = 128i64 * h;
+    // The middle of the band goes between y0 and y0 + swing. The bend of a half wave lies twice as far out as it reaches
+    int64:y = top << 6i64;
+    int64:thick = h << 6i64;
+    int64:i = 0i64;
+    drop put_move(o, from << 6i64, y + swing);
+    while (i < n) decreases (n - i) {
+        int64:x = (from + (i * step)) << 6i64;
+        bool:up = ((i & 1i64) == 0i64);
+        drop put_cubic(o, x + (24i64 * step), y + (is (up) : swing : 0i64), x + (40i64 * step), y + (is (up) : 0i64 : swing), x + (64i64 * step), y + (is (up) : 0i64 : swing));
+        i = i + 1i64;
+    }
+    int64:last = is ((n & 1i64) == 1i64) : 0i64 : swing;
+    drop put_line(o, (from + (n * step)) << 6i64, y + last + thick);
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        int64:x = (from + (i * step)) << 6i64;
+        bool:up = ((i & 1i64) == 0i64);
+        drop put_cubic(o, x + (40i64 * step), y + thick + (is (up) : 0i64 : swing), x + (24i64 * step), y + thick + (is (up) : swing : 0i64), x, y + thick + (is (up) : swing : 0i64));
+    }
+    drop put_close(o);
+    pass NIL;
+};

@@ -1,0 +1,136 @@
+mod:wp01_contracts;
+
+use "../src/contracts/geometry.npk".*;
+use "../src/contracts/scene.npk".*;
+use "../src/scene/outline_words.npk".*;
+use "../src/assets/atlas.npk".*;
+use "../src/assets/scaling.npk".*;
+use "../src/assets/spot_table.npk".*;
+use "./batch.npk".*;
+use "./veil.npk".*;
+use "./words.npk".*;
+
+func:affine_in = Transform(fixed uint8[]:b, int64:at) never fails {
+    pass Transform{ xx: raw get64(b, at), yx: raw get64(b, at + 8i64), xy: raw get64(b, at + 16i64), yy: raw get64(b, at + 24i64), dx: raw get64(b, at + 32i64), dy: raw get64(b, at + 40i64) };
+};
+func:put_affine = NIL(Out->:o, Transform:m) never fails { drop put64(o, m.xx); drop put64(o, m.yx); drop put64(o, m.xy); drop put64(o, m.yy); drop put64(o, m.dx); drop put64(o, m.dy); pass NIL; };
+
+// n[0] says what is asked. The bytes are numbers of 64 bits, and so is the answer.
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        o.n = 0i64;
+        int64:p = c.from;
+        pick (c.n[0i64]) {
+            (1i64) {                // for a scale, places: whole pixels, and 64ths
+                while (p + 8i64 <= c.to) decreases (c.to - p) { drop put64(@o, raw pixel_edge(raw get64(b, p), c.n[1i64])); drop put64(@o, raw in_pixels(raw get64(b, p), c.n[1i64])); p = p + 8i64; }
+            },
+            (2i64) { while (p + 96i64 <= c.to) decreases (c.to - p) { drop put_affine(@o, raw affine_then(raw affine_in(b, p), raw affine_in(b, p + 48i64))); p = p + 96i64; } },
+            (3i64) {
+                while (p + 48i64 <= c.to) decreases (c.to - p) { AffineResult:r = raw affine_inverse(raw affine_in(b, p)); drop put64(@o, is (r.ok) : 1i64 : 0i64); drop put_affine(@o, r.m); p = p + 48i64; }
+            },
+            (4i64) {                // a matrix and a box: where its corner goes, and the pixels that all of it touches
+                while (p + 80i64 <= c.to) decreases (c.to - p) {
+                    Transform:m = raw affine_in(b, p);
+                    PixelBox:q = PixelBox{ x0: raw get64(b, p + 48i64), y0: raw get64(b, p + 56i64), x1: raw get64(b, p + 64i64), y1: raw get64(b, p + 72i64) };
+                    PointQ6:u = raw affine_point(m, q.x0, q.y0, 0i64);
+                    PixelBox:r = raw affine_bounds(m, q);
+                    drop put64(@o, u.x); drop put64(@o, u.y); drop put64(@o, r.x0); drop put64(@o, r.y0); drop put64(@o, r.x1); drop put64(@o, r.y1);
+                    p = p + 80i64;
+                }
+            },
+            (5i64) { while (p + 8i64 <= c.to) decreases (c.to - p) { SineCosine:s = raw sine_cosine(raw get64(b, p)); drop put64(@o, s.sine); drop put64(@o, s.cosine); p = p + 8i64; } },
+            (*) {                   // a table: pairs of a key and what lies there, or -1 to ask for it. A page is emptied by the key -1
+                SpotTable:t = raw spot_table(16i64);
+                Atlas:a = raw new_atlas(512i64, 8388608i64);
+                AtlasSpot:s = raw atlas_place(@a, AtlasFormat.Cover, 8i64, 8i64);
+                AtlasSpot:q = raw atlas_place(@a, AtlasFormat.Colour, 8i64, 8i64);
+                while (p + 16i64 <= c.to) decreases (c.to - p) {
+                    int64:k = raw get64(b, p);
+                    int64:v = raw get64(b, p + 8i64);
+                    p = p + 16i64;
+                    SpotKey:key = raw with_number(EMPTY_KEY, k);
+                    if (k == -1i64) { a.pages[0i64].turn = a.pages[0i64].turn + 1i64; s.turn = s.turn + 1i64; continue; }
+                    if (v >= 0i64) { drop keep_spot(@t, @a, key, is (v % 7i64 == 0i64) : NO_SPOT : (is ((v & 1i64) == 0i64) : s : q), v, -v); continue; }
+                    FoundSpot:f = raw find_spot(@t, @a, key);
+                    drop put64(@o, is (!f.known) : -1i64 : (is (f.blank) : -2i64 : f.left));
+                }
+                drop put64(@o, t.list.count);
+            }
+        }
+        drop answer(0i64, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+        at = c.to;
+    }
+    pass NIL;
+};
+
+// --- For NIKOS: whatever the numbers are
+func:any_number = int64() never fails { pass (raw veil_any(5i64)); };
+func:any_affine = Transform() never fails { pass (raw good_affine(Transform{ xx: raw any_number(), yx: raw any_number(), xy: raw any_number(), yy: raw any_number(), dx: raw any_number(), dy: raw any_number() })); };
+func:any_box = PixelBox() never fails { pass PixelBox{ x0: raw any_number(), y0: raw any_number(), x1: raw any_number(), y1: raw any_number() }; };
+
+pub func:proof_numbers = int32() never fails {
+    int64:n = raw pixel_edge(raw any_number(), raw veil_int(120i64, LEAST_SCALE, MOST_SCALE));
+    n = n + (raw in_pixels(raw any_number(), raw veil_int(120i64, LEAST_SCALE, MOST_SCALE)));
+    Transform:a = raw any_affine();
+    Transform:b = raw affine_then(a, raw any_affine());
+    AffineResult:r = raw affine_inverse(b);
+    PixelBox:q = raw affine_bounds(r.m, raw common_box(raw any_box(), EVERYWHERE));
+    if ((q.x0 < -262145i64) && (q.x1 > 262145i64)) { pass 1i32; }
+    SineCosine:s = raw sine_cosine(raw any_number());
+    b = raw turned_around(s.sine, PointQ6{ x: raw near_enough(raw any_number()), y: raw near_enough(raw any_number()) });
+    b = raw axes_then(n, 5i64, raw near_enough(raw any_number()), 7i64, 0i64, 1i64, b);
+    if ((b.xx == 77i64) && (b.dx == 1i64)) { pass 2i32; }
+    pass 0i32;
+};
+
+pub func:proof_outlines = int32() never fails {
+    int32[20]:w = [];
+    int64:i = 0i64;
+    while (i < 20i64) decreases (20i64 - i) { w[i] = (raw veil_any(i & 7i64)) =>! int32; i = i + 1i64; }
+    int64:n = raw veil_int(20i64, 0i64, 20i64);
+    PixelBox:b = raw outline_bounds(w[0i64...n], raw any_affine());
+    if (b.x1 - b.x0 > 600000i64) { pass 1i32; }
+    pass 0i32;
+};
+
+pub func:proof_scaling = int32() never fails {
+    uint8[96]:from = [];
+    uint8[64]:to = [];
+    drop veil_bytes(from[0i64...96i64]);
+    int64:n = raw veil_int(3i64, 1i64, 4i64);
+    PixelBox:part = PixelBox{ x0: raw near_enough(raw any_number()), y0: raw near_enough(raw any_number()), x1: 0i64, y1: 0i64 };
+    part.x1 = part.x0 + n;
+    part.y1 = part.y0 + 4i64;
+    discard(raw turn_part(from[0i64...96i64], 6i64, 4i64, 4i64, PixelBox{ x0: 1i64, y0: 0i64, x1: raw veil_int(4i64, 0i64, 7i64), y1: 3i64 }, raw any_affine(), (raw any_number()) == 1i64, (raw any_number()) == 2i64, part, to[0i64...64i64]));
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 1i64) { drop run(string_from_bytes(argv[1i64].ptr, argv[1i64].len)); exit 0i32; }
+    exit (raw proof_numbers()) + (raw proof_outlines()) + (raw proof_scaling());
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

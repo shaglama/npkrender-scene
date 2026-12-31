@@ -1,0 +1,211 @@
+mod:streams;
+
+// Pictures that come from somewhere else, one after the other: the frames of a video, or what another program or a script has drawn. A scene names the stream, and shows what that has when it is drawn. The
+// last frame is kept here, so that it is still there when the renderer is another one.
+use "../contracts/geometry.npk".*;
+use "../contracts/scene.npk".{StreamId, PictureId, NO_PICTURE};
+use "./pictures.npk".*;
+
+#[derive(Copy)]
+pub enum:StreamFormat = {
+    Empty;                  // there is no frame: nothing is seen
+    Bgra;                   // four bytes for each pixel, multiplied by alpha
+    Nv12;                   // brightness, a byte for each pixel, and two bytes of colour for each four of them
+    P010;                   // the same with 10 bits, the upper ones of two bytes
+};
+#[derive(Copy)]
+pub enum:VideoMatrix = { Bt601; Bt709; Bt2020; };
+// How the numbers of a video are meant. `center_x`: a colour is in the middle of two pixels, and not at the first one.
+#[derive(Copy)]
+pub struct:VideoColors = { VideoMatrix:matrix; bool:full_range; bool:center_x; bool:center_y; };
+pub fixed VideoColors:USUAL_VIDEO = VideoColors{ matrix: VideoMatrix.Bt709, full_range: false, center_x: false, center_y: true };
+
+pub struct:StreamEntry = {
+    int64:id;                       // of the stream that is here, and of the one that was with a minus
+    StreamFormat:format;
+    int64:width; int64:height;
+    int64:turn;                     // another number with every frame
+    VideoColors:colors;
+    buffer:first; buffer:second;    // the planes of a video, without gaps between their rows
+    PictureId:copy;                 // the frame as a picture. Of a video only when somebody needs it
+    int64:copy_turn;
+};
+pub struct:Streams = { List<StreamEntry>:list; };        // the first one is nobody's
+fixed int64:STREAM_SLOTS = 4096i64;
+fixed int64:LARGEST_STREAM = 8192i64;
+
+func:no_stream = StreamEntry(int64:id) never fails {
+    pass StreamEntry{ id: id, format: StreamFormat.Empty, width: 0i64, height: 0i64, turn: 0i64, colors: USUAL_VIDEO, first: buffer_new(0i64), second: buffer_new(0i64), copy: NO_PICTURE, copy_turn: 0i64 };
+};
+pub func:new_streams = Streams() never fails {
+    Streams:s = Streams{ list: raw list_init::<StreamEntry>(2i64) };
+    drop list_push(@s.list, raw no_stream(0i64));
+    pass s;
+};
+pub func:stream_slot = int64(Streams->:s, StreamId:stream) never fails {
+    int64:i = stream.id & (STREAM_SLOTS - 1i64);
+    if ((stream.id <= 0i64) || (i >= s.list.count)) { pass 0i64; }
+    pass is (s.list[i].id == stream.id) : i : 0i64;
+};
+// Its number is 0 when there are too many.
+pub func:open_stream = StreamId(Streams->:s) never fails {
+    int64:i = 1i64;
+    while (i < s.list.count) decreases (s.list.count - i) { if (s.list[i].id <= 0i64) { break; } i = i + 1i64; }
+    if (i >= STREAM_SLOTS) { pass StreamId{ id: 0i64 }; }
+    if (i == s.list.count) { drop list_push(@s.list, raw no_stream(0i64 - i)); }
+    int64:id = STREAM_SLOTS - s.list[i].id;
+    int64:turn = s.list[i].turn + 1i64;
+    s.list[i] = raw no_stream(id);
+    s.list[i].turn = turn;
+    pass StreamId{ id: id };
+};
+pub func:close_stream = NIL(Streams->:s, Pictures->:p, StreamId:stream) never fails {
+    int64:i = raw stream_slot(s, stream);
+    if (i == 0i64) { pass NIL; }
+    drop drop_picture(p, s.list[i].copy);
+    int64:turn = s.list[i].turn + 1i64;
+    s.list[i] = raw no_stream(0i64 - stream.id);
+    s.list[i].turn = turn;
+    pass NIL;
+};
+
+// Nothing is seen from now on, until there is another frame.
+pub func:show_nothing = NIL(Streams->:s, StreamId:stream) never fails {
+    int64:i = raw stream_slot(s, stream);
+    if (i > 0i64) { s.list[i].format = StreamFormat.Empty; s.list[i].turn = s.list[i].turn + 1i64; }
+    pass NIL;
+};
+// The next frame, as rows of pixels with blue first. False when it makes no sense: then it is still the one before.
+pub func:show_pixels = bool(Streams->:s, Pictures->:p, StreamId:stream, int64:width, int64:height, fixed uint8[]:bytes, int64:stride) never fails {
+    int64:i = raw stream_slot(s, stream);
+    if ((i == 0i64) || (width < 1i64) || (height < 1i64)) { pass false; }
+    if (!(raw picture_becomes(p, s, i, width, height, bytes, stride))) { pass false; }
+    s.list[i].format = StreamFormat.Bgra;
+    s.list[i].width = width;
+    s.list[i].height = height;
+    s.list[i].turn = s.list[i].turn + 1i64;
+    s.list[i].copy_turn = s.list[i].turn;
+    pass true;
+};
+func:picture_becomes = bool(Pictures->:p, Streams->:s, int64:i, int64:width, int64:height, fixed uint8[]:bytes, int64:stride) never fails {
+    PictureInfo:q = raw picture_info(p, s.list[i].copy);
+    if (q.there && (q.width == width) && (q.height == height)) { pass (raw change_picture(p, s.list[i].copy, 0i64, 0i64, width, height, bytes, stride)); }
+    PictureId:n = raw add_picture(p, width, height, bytes, stride);
+    if (n.id == 0i64) { pass false; }
+    drop drop_picture(p, s.list[i].copy);
+    s.list[i].copy = n;
+    pass true;
+};
+
+func:take_plane = buffer(fixed uint8[]:from, int64:row, int64:rows, int64:stride) never fails {
+    buffer:b = buffer_new(row * rows);
+    int64:y = 0i64;
+    while (y < rows) decreases (rows - y) {
+        uint8[]:to = b[(y * row)...((y + 1i64) * row)];
+        fixed uint8[]:line = from[(y * stride)...((y * stride) + row)];
+        discard(mmov(to.ptr =>! wild uint8->, line.ptr, line.len));
+        y = y + 1i64;
+    }
+    pass b;
+};
+// The next frame of a video: a plane of brightness, and one of colours with half as many rows. False when it makes no sense.
+pub func:show_video = bool(Streams->:s, StreamId:stream, StreamFormat:format, VideoColors:colors, int64:width, int64:height, fixed uint8[]:first, int64:first_stride, fixed uint8[]:second, int64:second_stride)
+        never fails {
+    int64:i = raw stream_slot(s, stream);
+    if ((i == 0i64) || ((format != StreamFormat.Nv12) && (format != StreamFormat.P010))) { pass false; }
+    if ((width < 2i64) || (height < 2i64) || (width > LARGEST_STREAM) || (height > LARGEST_STREAM) || (((width | height) & 1i64) != 0i64)) { pass false; }
+    int64:row = width * (is (format == StreamFormat.P010) : 2i64 : 1i64);
+    if ((first_stride < row) || (second_stride < row) || (first.len < ((height - 1i64) * first_stride) + row) || (second.len < (((height / 2i64) - 1i64) * second_stride) + row)) { pass false; }
+    s.list[i].first = raw take_plane(first, row, height, first_stride);
+    s.list[i].second = raw take_plane(second, row, height / 2i64, second_stride);
+    s.list[i].format = format;
+    s.list[i].colors = colors;
+    s.list[i].width = width;
+    s.list[i].height = height;
+    s.list[i].turn = s.list[i].turn + 1i64;
+    pass true;
+};
+
+// --- Video as pixels, for a renderer that has no other way
+
+// What each of the numbers is worth in 255ths of a colour, with 20 fractional bits.
+#[derive(Copy)]
+struct:VideoSums = { int64:y; int64:y_zero; int64:c_zero; int64:red_v; int64:green_u; int64:green_v; int64:blue_u; };
+func:sums_for = VideoSums(VideoColors:c, bool:ten) pure never fails {
+    int64:kr = is (c.matrix == VideoMatrix.Bt601) : 2990i64 : (is (c.matrix == VideoMatrix.Bt709) : 2126i64 : 2627i64);        // 10,000ths
+    int64:kb = is (c.matrix == VideoMatrix.Bt601) : 1140i64 : (is (c.matrix == VideoMatrix.Bt709) : 722i64 : 593i64);
+    int64:k = is (ten) : 4i64 : 1i64;
+    int64:most = is (ten) : 1023i64 : 255i64;
+    int64:one = 1048576i64 * 255i64;
+    int64:y = one / (is (c.full_range) : most : 219i64 * k);
+    int64:u = one / (is (c.full_range) : most : 224i64 * k);
+    int64:red = (2i64 * (10000i64 - kr) * u) / 10000i64;
+    int64:blue = (2i64 * (10000i64 - kb) * u) / 10000i64;
+    int64:kg = 10000i64 - kr - kb;
+    pass VideoSums{ y: y, y_zero: is (c.full_range) : 0i64 : 16i64 * k, c_zero: 128i64 * k, red_v: red, green_u: (blue * kb) / kg, green_v: (red * kr) / kg, blue_u: blue };
+};
+func:number_at = int64(fixed uint8[]:p, int64:i, bool:ten) never fails {
+    if (!ten) { pass (p[i] => int64); }
+    pass (((p[2i64 * i] => int64) | ((p[(2i64 * i) + 1i64] => int64) << 8i64)) >> 6i64);
+};
+func:as_byte = uint8(int64:v) pure never fails { pass ((raw between((v + 524288i64) >> 20i64, 0i64, 255i64)) =>! uint8); };
+
+// Which of the colours are next to a pixel, and how much of the second counts, in quarters.
+#[derive(Copy)]
+struct:TwoTones = { int64:one; int64:two; int64:part; };
+func:tones_at = TwoTones(int64:x, bool:center, int64:n) pure never fails {
+    int64:at = is (center) : (2i64 * x) - 1i64 : 2i64 * x;              // quarters of a colour's pixel, from the middle of the first one
+    int64:i = at >> 2i64;
+    pass TwoTones{ one: raw between(i, 0i64, n - 1i64), two: raw between(i + 1i64, 0i64, n - 1i64), part: at & 3i64 };
+};
+func:video_to_pixels = NIL(StreamEntry->:e, uint8[]:out) never fails {
+    bool:ten = (e.format == StreamFormat.P010);
+    VideoSums:k = raw sums_for(e.colors, ten);
+    int64:w = e.width;
+    int64:half = w / 2i64;
+    int64:y = 0i64;
+    while (y < e.height) decreases (e.height - y) {
+        TwoTones:v = raw tones_at(y, e.colors.center_y, e.height / 2i64);
+        int64:x = 0i64;
+        while (x < w) decreases (w - x) {
+            TwoTones:h = raw tones_at(x, e.colors.center_x, half);
+            int64:cb = 0i64;
+            int64:cr = 0i64;
+            int64:j = 0i64;
+            while (j < 4i64) decreases (4i64 - j) {
+                int64:weight = (is ((j & 1i64) == 0i64) : 4i64 - h.part : h.part) * (is (j < 2i64) : 4i64 - v.part : v.part);
+                if (weight > 0i64) {
+                    int64:at = 2i64 * (((is (j < 2i64) : v.one : v.two) * half) + (is ((j & 1i64) == 0i64) : h.one : h.two));
+                    cb = cb + (weight * (raw number_at(e.second[0i64...e.second.len], at, ten)));
+                    cr = cr + (weight * (raw number_at(e.second[0i64...e.second.len], at + 1i64, ten)));
+                }
+                j = j + 1i64;
+            }
+            int64:a = ((raw number_at(e.first[0i64...e.first.len], (y * w) + x, ten)) - k.y_zero) * k.y;
+            cb = cb - (16i64 * k.c_zero);
+            cr = cr - (16i64 * k.c_zero);
+            int64:to = 4i64 * ((y * w) + x);
+            out[to] = raw as_byte(a + ((cb * k.blue_u) >> 4i64));
+            out[to + 1i64] = raw as_byte(a - (((cb * k.green_u) + (cr * k.green_v)) >> 4i64));
+            out[to + 2i64] = raw as_byte(a + ((cr * k.red_v) >> 4i64));
+            out[to + 3i64] = 255u8;
+            x = x + 1i64;
+        }
+        y = y + 1i64;
+    }
+    pass NIL;
+};
+
+// The frame as a picture. NO_PICTURE when there is none.
+pub func:stream_picture = PictureId(Streams->:s, Pictures->:p, StreamId:stream) never fails {
+    int64:i = raw stream_slot(s, stream);
+    if (i == 0i64) { pass NO_PICTURE; }
+    if (s.list[i].format == StreamFormat.Empty) { pass NO_PICTURE; }
+    if (s.list[i].copy_turn == s.list[i].turn) { pass s.list[i].copy; }
+    int64:n = 4i64 * (s.list[i].width * s.list[i].height);
+    buffer:pixels = buffer_new(n);
+    drop video_to_pixels(@s.list[i], pixels[0i64...n]);
+    if (!(raw picture_becomes(p, s, i, s.list[i].width, s.list[i].height, pixels[0i64...n], 4i64 * s.list[i].width))) { pass NO_PICTURE; }
+    s.list[i].copy_turn = s.list[i].turn;
+    pass s.list[i].copy;
+};

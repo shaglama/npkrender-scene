@@ -1,0 +1,289 @@
+mod:fb_lowering;
+
+// A scene at one moment as the commands of npkrender-fb.
+use "../contracts/geometry.npk".*;
+use "../contracts/scene.npk".*;
+use "../scene/frame_view.npk".*;
+use "../scene/scene_changes.npk".{Changes};
+use "./lowering.npk".*;
+use "../assets/atlas.npk".{AtlasFormat};
+use "../assets/supplies.npk".*;
+use "../assets/ramps.npk".*;
+use "../../../npkrender-fb/src/contracts/primitives_fb.npk".{FbCmdList, FbPrimCmd, FbPrimKind, FbPaint, FbBlend, FbGradient, GradientKind, GradientExtend, RoundClip, RectPx, RectQ6, CornersQ6, SidesQ6, NO_CMD, NO_CORNERS, cmd_list};
+
+// The colours of gradients stay from frame to frame, as long as there aren't too many.
+#[derive(Copy)]
+struct:KeptRamp = { uint64:key; int64:opacity; int64:from; bool:solid; };
+pub struct:FbLowering = {
+    FbCmdList:l;
+    List<KeptRamp>:ramps;
+    Ramp:ramp;
+    List<int64>:round_of;           // for each clip of the scene the one of the frame, or -1
+    List<int64>:round_from;         // which clip of the scene a layer was cut by already, for each that is open
+    List<bool>:wrapped;             // whether a group has another one around it, for its corners
+    // A renderer's own number for each page of the atlas
+    List<int64>:pages;
+};
+pub func:fb_lowering = FbLowering() never fails {
+    pass FbLowering{ l: raw cmd_list(), ramps: raw list_init::<KeptRamp>(4i64), ramp: raw new_ramp(), round_of: raw list_init::<int64>(8i64), round_from: raw list_init::<int64>(4i64),
+                     wrapped: raw list_init::<bool>(4i64), pages: raw list_init::<int64>(8i64) };
+};
+fixed int64:MOST_RAMPS = 256i64;
+
+func:clear = NIL(FbLowering->:w, int64:gradients) never fails {
+    drop list_clear(@w.l.cmds);
+    drop list_clear(@w.l.gradients);
+    drop list_clear(@w.l.round_clips);
+    drop list_clear(@w.l.strips);
+    drop list_clear(@w.l.coverage);
+    drop list_clear(@w.round_of);
+    drop list_clear(@w.round_from);
+    drop list_clear(@w.wrapped);
+    if (w.ramps.count + gradients > MOST_RAMPS) { drop list_clear(@w.ramps); drop list_clear(@w.l.ramps); }
+    pass NIL;
+};
+
+func:rect_px = RectPx(PixelBox:b) pure never fails { pass RectPx{ x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 }; };
+func:moved_rect = RectQ6(BoxQ6:b, int64:dx, int64:dy) pure never fails { pass RectQ6{ x0: b.x0 + dx, y0: b.y0 + dy, x1: b.x1 + dx, y1: b.y1 + dy }; };
+func:corners_of = CornersQ6(Corners:r) pure never fails { pass CornersQ6{ top_left: r.top_left, top_right: r.top_right, bottom_right: r.bottom_right, bottom_left: r.bottom_left }; };
+
+func:blend_of = FbBlend(Blend:b) pure never fails {
+    pick (b) {
+        (Blend.Over) { pass FbBlend.SrcOver; }, (Blend.Multiply) { pass FbBlend.Multiply; }, (Blend.Screen) { pass FbBlend.Screen; }, (Blend.Overlay) { pass FbBlend.Overlay; },
+        (Blend.Darken) { pass FbBlend.Darken; }, (Blend.Lighten) { pass FbBlend.Lighten; }, (Blend.ColorDodge) { pass FbBlend.ColorDodge; }, (Blend.ColorBurn) { pass FbBlend.ColorBurn; },
+        (Blend.HardLight) { pass FbBlend.HardLight; }, (Blend.SoftLight) { pass FbBlend.SoftLight; }, (Blend.Difference) { pass FbBlend.Difference; }, (Blend.Exclusion) { pass FbBlend.Exclusion; },
+        (Blend.Hue) { pass FbBlend.Hue; }, (Blend.Saturation) { pass FbBlend.Saturation; }, (Blend.Color) { pass FbBlend.Color; }, (Blend.Luminosity) { pass FbBlend.Luminosity; }, (Blend.Plus) { pass FbBlend.Plus; }
+    }
+};
+
+// Where the 1,024 colours of a gradient begin.
+func:ramp_for = KeptRamp(FbLowering->:w, Scene->:s, int64:gradient, int64:opacity) never fails {
+    SceneGradient:g = s.gradients[gradient];
+    int64:i = w.ramps.count;
+    while (i > 0i64) decreases i { i = i - 1i64; if ((w.ramps[i].key == g.key) && (w.ramps[i].opacity == opacity)) { pass w.ramps[i]; } }
+    drop make_ramp(s, @g, opacity, @w.ramp);
+    KeptRamp:r = KeptRamp{ key: g.key, opacity: opacity, from: w.l.ramps.count, solid: w.ramp.solid };
+    i = 0i64;
+    while (i < RAMP_COLOURS) decreases (RAMP_COLOURS - i) { drop list_push(@w.l.ramps, w.ramp.colours[i]); i = i + 1i64; }
+    drop list_push(@w.ramps, r);
+    pass r;
+};
+// A gradient of the scene, seen through a slot. False when the slot leaves nothing of it.
+func:gradient_for = bool(FbLowering->:w, Scene->:s, int64:gradient, SlotNow:n) never fails {
+    SeenGradient:q = raw seen_gradient(s.gradients[gradient], n);
+    if (!q.ok) { pass false; }
+    KeptRamp:r = raw ramp_for(w, s, gradient, n.opacity);
+    drop list_push(@w.l.gradients, FbGradient{
+        kind: is (q.g.kind == PaintKind.Linear) : GradientKind.Linear : (is (q.g.kind == PaintKind.Radial) : GradientKind.Radial : GradientKind.Conic),
+        extend: is (q.g.extend == PaintExtend.Pad) : GradientExtend.Pad : (is (q.g.extend == PaintExtend.Repeat) : GradientExtend.Repeat : GradientExtend.Reflect),
+        ramp: r.from, no_alpha: r.solid, xx: q.g.xx, yx: q.g.yx, dx: q.g.dx, xy: q.g.xy, yy: q.g.yy, dy: q.g.dy, focal_x: q.g.focal_x, focal_r: q.g.focal_r });
+    pass true;
+};
+
+// The clip with corners that a command is cut by itself, and not a layer around it.
+func:round_for = int64(FbLowering->:w, FrameView->:v, int64:clip) never fails {
+    if (!v.clips[clip].round) { pass -1i64; }
+    if (w.round_from.count > 0i64) {
+        int64:around = w.round_from[w.round_from.count - 1i64];
+        if (around >= 0i64) { if (raw same_corners(@v.clips[around], @v.clips[clip])) { pass -1i64; } }
+    }
+    while (w.round_of.count <= clip) decreases (clip + 1i64 - w.round_of.count) { drop list_push(@w.round_of, -1i64); }
+    if (w.round_of[clip] >= 0i64) { pass w.round_of[clip]; }
+    SeenClip:c = v.clips[clip];
+    // The one that was made last is mostly the same
+    int64:n = w.l.round_clips.count;
+    RoundClip:r = RoundClip{ box: raw moved_rect(c.edge, 0i64, 0i64), radii: raw corners_of(c.radii) };
+    if (n > 0i64) {
+        RoundClip:p = w.l.round_clips[n - 1i64];
+        if ((p.box.x0 == r.box.x0) && (p.box.y0 == r.box.y0) && (p.box.x1 == r.box.x1) && (p.box.y1 == r.box.y1) && (p.radii.top_left == r.radii.top_left) && (p.radii.top_right == r.radii.top_right)
+            && (p.radii.bottom_right == r.radii.bottom_right) && (p.radii.bottom_left == r.radii.bottom_left)) { w.round_of[clip] = n - 1i64; pass n - 1i64; }
+    }
+    drop list_push(@w.l.round_clips, r);
+    w.round_of[clip] = n;
+    pass n;
+};
+
+func:open_group = NIL(FbLowering->:w, Scene->:s, FrameView->:v, int64:i) never fails {
+    SceneCmd->:c = @s.cmds[i];
+    SeenClip->:k = @v.clips[c.clip];
+    // What is in a mask is cut itself: a mask leaves nothing where it has nothing
+    bool:mask = (c.kind == SceneKind.Mask);
+    int64:round = is (mask) : -1i64 : raw round_for(w, v, c.clip);
+    FbPrimCmd:q = NO_CMD;
+    if (round >= 0i64) {
+        // The corners cut the whole group at once
+        q.kind = FbPrimKind.PushClip;
+        q.clip = raw rect_px(v.cmds[i].box);
+        q.box = raw moved_rect(k.edge, 0i64, 0i64);
+        q.radii = raw corners_of(k.radii);
+        drop list_push(@w.l.cmds, q);
+        q = NO_CMD;
+    }
+    q.kind = is (mask) : FbPrimKind.PushMask : FbPrimKind.PushLayer;
+    q.clip = raw rect_px(v.cmds[i].box);
+    q.opacity = ((c.opacity * v.slots[c.slot].opacity) + 127i64) / 255i64;
+    q.blend = raw blend_of(c.blend);
+    q.sigma = c.sigma;
+    q.color = c.color;
+    q.luminance = c.luminance;
+    drop list_push(@w.l.cmds, q);
+    drop list_push(@w.wrapped, round >= 0i64);
+    int64:cut = is (k.round) : c.clip : -1i64;
+    if (mask) { cut = is (w.round_from.count > 0i64) : w.round_from[raw higher_of(w.round_from.count - 1i64, 0i64)] : -1i64; }
+    drop list_push(@w.round_from, cut);
+    pass NIL;
+};
+
+// Makes the list for a frame. The scene has no fault, `u` has what it takes from pages, and `g` says what has only moved.
+pub func:lower_to_fb = NIL(FbLowering->:w, Scene->:s, FrameView->:v, Supplies->:u, Changes->:g) never fails {
+    drop clear(w, s.gradients.count);
+    FbPrimCmd:q = NO_CMD;
+    if (g.scrolled) {
+        q.kind = FbPrimKind.ScrollRect;
+        q.clip = raw rect_px(g.pane);
+        q.dx = g.dx;
+        q.dy = g.dy;
+        drop list_push(@w.l.cmds, q);
+        q = NO_CMD;
+    }
+    if (s.paper != 0u32) {
+        q.box = RectQ6{ x0: 0i64, y0: 0i64, x1: s.width << 6i64, y1: s.height << 6i64 };
+        q.color = s.paper;
+        drop list_push(@w.l.cmds, q);
+    }
+    int64:i = 0i64;
+    while (i < s.cmds.count) decreases (s.cmds.count - i) {
+        SceneCmd->:c = @s.cmds[i];
+        int64:here = i;
+        i = i + 1i64;
+        if (c.kind == SceneKind.Pop) {
+            q = NO_CMD;
+            q.kind = FbPrimKind.Pop;
+            drop list_push(@w.l.cmds, q);
+            if (w.wrapped.count > 0i64) {
+                if (w.wrapped[w.wrapped.count - 1i64]) { drop list_push(@w.l.cmds, q); }
+                drop list_truncate(@w.wrapped, w.wrapped.count - 1i64);
+                drop list_truncate(@w.round_from, w.round_from.count - 1i64);
+            }
+            continue;
+        }
+        if (raw is_nowhere(v.cmds[here].box)) {
+            // A layer that nothing is seen of goes with all that is in it. A mask without anything leaves nothing
+            if (c.kind == SceneKind.Layer) { i = v.mates[here] + 1i64; }
+            if (c.kind != SceneKind.Mask) { continue; }
+        }
+        if ((c.kind == SceneKind.Layer) || (c.kind == SceneKind.Mask)) { drop open_group(w, s, v, here); continue; }
+        SlotNow:n = v.slots[c.slot];
+        bool:moves = raw only_moves(n.m);
+        int64:dx = is (moves) : n.m.dx >> 16i64 : 0i64;
+        int64:dy = is (moves) : n.m.dy >> 16i64 : 0i64;
+        q = NO_CMD;
+        q.clip = raw rect_px(v.cmds[here].box);
+        q.round_clip = raw round_for(w, v, c.clip);
+        q.color = raw faded(c.color, n.opacity);
+        if (c.gradient >= 0i64) {
+            if (!(raw gradient_for(w, s, c.gradient, n))) { continue; }
+            q.paint = FbPaint.Gradient;
+            q.gradient = w.l.gradients.count - 1i64;
+        }
+        int64:from = u.first[here];
+        int64:to = u.first[here + 1i64];
+        if (c.kind == SceneKind.Quad) {
+            if (moves) {
+                q.box = raw moved_rect(c.box, dx << 6i64, dy << 6i64);
+                q.radii = raw corners_of(c.radii);
+                q.border = SidesQ6{ top: c.border.top, right: c.border.right, bottom: c.border.bottom, left: c.border.left };
+                q.border_color = raw faded(c.border_color, n.opacity);
+                bool:plain = ((c.border_color == 0u32) && (raw no_corners(c.radii)));
+                q.kind = is (plain) : FbPrimKind.OpaqueRect : FbPrimKind.RRectSdf;
+                drop list_push(@w.l.cmds, q);
+                continue;
+            }
+            // One that turns is an outline: first what fills it, and then its border
+            if (from < to) { if ((c.gradient >= 0i64) || (c.color != 0u32)) { if (u.blits[from].w > 0i64) { drop put_cover(w, @q, u.blits[from], 0i64, 0i64); } from = from + 1i64; } }
+            q.paint = FbPaint.Solid;
+            q.color = raw faded(c.border_color, n.opacity);
+            while (from < to) decreases (to - from) { drop put_cover(w, @q, u.blits[from], 0i64, 0i64); from = from + 1i64; }
+            continue;
+        }
+        if ((c.kind == SceneKind.Shadow) && moves) {
+            q.kind = FbPrimKind.BoxShadowLut;
+            q.box = raw moved_rect(c.box, dx << 6i64, dy << 6i64);
+            q.radii = raw corners_of(c.radii);
+            q.dx = c.dx;
+            q.dy = c.dy;
+            q.spread = c.spread;
+            q.sigma = c.sigma;
+            q.inset = c.inset;
+            drop list_push(@w.l.cmds, q);
+            continue;
+        }
+        if (c.kind == SceneKind.Glyphs) {
+            q.kind = FbPrimKind.GlyphMaskBlit;
+            q.color = is (n.opacity >= 255i64) : c.color : raw thinner(c.color, n.opacity);
+            while (from < to) decreases (to - from) {
+                Blit:b = u.blits[from];
+                from = from + 1i64;
+                bool:own = (b.format == AtlasFormat.Colour);
+                q.kind = is (own) : FbPrimKind.AtlasBlit : FbPrimKind.GlyphMaskBlit;
+                q.opacity = is (own) : (((c.color >> 24u32) => int64) * n.opacity + 127i64) / 255i64 : 255i64;
+                drop put_blit_cmd(w, @q, b, dx, dy);
+            }
+            continue;
+        }
+        // Outlines, pictures, and what stands in for a widget or a shadow that turns
+        while (from < to) decreases (to - from) {
+            Blit:b = u.blits[from];
+            from = from + 1i64;
+            if (b.format == AtlasFormat.Cover) { drop put_cover(w, @q, b, dx, dy); continue; }
+            q.kind = FbPrimKind.AtlasBlit;
+            q.opacity = ((c.opacity * n.opacity) + 127i64) / 255i64;
+            // Corners are those of all of the picture, of which this may be a part
+            if (moves && (!(raw no_corners(c.radii)))) { drop put_round_picture(w, @q, b, dx, dy, c); continue; }
+            drop put_blit_cmd(w, @q, b, dx, dy);
+        }
+    }
+    pass NIL;
+};
+
+func:page_number = int64(FbLowering->:w, int64:page) never fails { pass is (page < w.pages.count) : w.pages[page] : 0i64; };
+func:put_blit_cmd = NIL(FbLowering->:w, FbPrimCmd->:q, Blit:b, int64:dx, int64:dy) never fails {
+    FbPrimCmd:c = <-q;
+    c.box = RectQ6{ x0: (b.x + dx) << 6i64, y0: (b.y + dy) << 6i64, x1: (b.x + dx + b.w) << 6i64, y1: (b.y + dy + b.h) << 6i64 };
+    c.page = raw page_number(w, b.page);
+    c.src_x = b.from_x;
+    c.src_y = b.from_y;
+    drop list_push(@w.l.cmds, c);
+    pass NIL;
+};
+func:put_cover = NIL(FbLowering->:w, FbPrimCmd->:q, Blit:b, int64:dx, int64:dy) never fails {
+    FbPrimCmd:c = <-q;
+    c.kind = FbPrimKind.CoverBlit;
+    drop put_blit_cmd(w, @c, b, dx, dy);
+    pass NIL;
+};
+// A picture with corners.
+func:put_round_picture = NIL(FbLowering->:w, FbPrimCmd->:q, Blit:b, int64:dx, int64:dy, SceneCmd->:s) never fails {
+    FbPrimCmd:c = <-q;
+    if ((b.x == s.box.x0 >> 6i64) && (b.y == s.box.y0 >> 6i64)) {
+        c.box = raw moved_rect(s.box, dx << 6i64, dy << 6i64);
+        c.radii = raw corners_of(s.radii);
+        c.page = raw page_number(w, b.page);
+        c.src_x = b.from_x;
+        c.src_y = b.from_y;
+        drop list_push(@w.l.cmds, c);
+        pass NIL;
+    }
+    // Of a large picture there may only be a part: its corners cut that
+    FbPrimCmd:around = NO_CMD;
+    around.kind = FbPrimKind.PushClip;
+    around.clip = q.clip;
+    around.box = raw moved_rect(s.box, dx << 6i64, dy << 6i64);
+    around.radii = raw corners_of(s.radii);
+    drop list_push(@w.l.cmds, around);
+    drop put_blit_cmd(w, @c, b, dx, dy);
+    around = NO_CMD;
+    around.kind = FbPrimKind.Pop;
+    drop list_push(@w.l.cmds, around);
+    pass NIL;
+};

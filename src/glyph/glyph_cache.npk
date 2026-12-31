@@ -1,0 +1,200 @@
+mod:glyph_cache;
+
+// Glyphs as pixels on the pages of the atlas, each made once for a size and one of four places between two pixels.
+use "../contracts/geometry.npk".*;
+use "../assets/atlas.npk".*;
+use "../scene/gradient_shapes.npk".{length_of};
+use "../assets/ink.npk".*;
+use "../assets/keys.npk".*;
+use "../assets/shape_cache.npk".{ShapeCache, PlacedSpot, NOT_SEEN, find_shape};
+use "../scene/outline_words.npk".{outline_bounds};
+use "./glyph_outline.npk".*;
+use "./color_glyph.npk".*;
+use "../../../npktext-shape/src/session/shape_session.npk".{ShapeSession};
+
+#[derive(Copy)]
+pub enum:GlyphForm = {
+    Blank;              // nothing to be seen
+    Cover;
+    Stripes;
+    Colour;
+};
+#[derive(Copy)]
+pub struct:GlyphSpot = { GlyphForm:form; AtlasSpot:spot; int64:left; int64:top; };      // where its pixels begin, from the pixel of its origin
+fixed GlyphSpot:BLANK = GlyphSpot{ form: GlyphForm.Blank, spot: NO_SPOT, left: 0i64, top: 0i64 };
+
+// `what` has the glyph, its size, its place between two pixels and how it is drawn. `color` is that of the text, for a glyph that mixes it with colours of its own, and 0 for all others.
+#[derive(Copy)]
+struct:GlyphEntry = { int64:font; uint64:what; uint32:color; bool:taken; GlyphSpot:value; };
+
+pub struct:GlyphCache = {
+    List<GlyphEntry>:table;             // its size is a power of 2
+    int64:count;
+    GlyphLines:lines;
+    buffer:pixels;
+    ColorGlyphs:colours;
+    int64:made;                         // glyphs that were drawn, ever
+};
+pub func:glyph_cache = GlyphCache() never fails {
+    GlyphCache:g = GlyphCache{ table: raw list_init::<GlyphEntry>(1024i64), count: 0i64, lines: raw glyph_lines(), pixels: buffer_new(4096i64), colours: raw color_glyphs(), made: 0i64 };
+    drop empty_table(@g, 1024i64);
+    pass g;
+};
+func:empty_table = NIL(GlyphCache->:g, int64:size) never fails {
+    drop list_clear(@g.table);
+    while (g.table.count < size) decreases (size - g.table.count) { drop list_push(@g.table, GlyphEntry{ font: 0i64, what: 0u64, color: 0u32, taken: false, value: BLANK }); }
+    g.count = 0i64;
+    pass NIL;
+};
+
+func:place_of = int64(GlyphCache->:g, int64:font, uint64:what, uint32:color) never fails {
+    int64:mask = g.table.count - 1i64;
+    int64:i = ((raw key_with(raw key_two(KEY_START, font, color => int64), what)) & (mask =>! uint64)) =>! int64;
+    while (g.table[i].taken) unbounded {
+        if ((g.table[i].what == what) && (g.table[i].font == font) && (g.table[i].color == color)) { pass i; }
+        i = (i + 1i64) & mask;
+    }
+    pass i;
+};
+
+// Whether an entry is still worth something.
+func:entry_lives = bool(Atlas->:a, GlyphSpot:v) never fails {
+    if (v.form == GlyphForm.Blank) { pass true; }
+    if ((v.spot.page < 0i64) || (v.spot.page >= a.pages.count)) { pass false; }
+    pass (a.pages[v.spot.page].turn == v.spot.turn);
+};
+// Makes room for more: those whose pixels are gone are left out, and only when that isn't enough is the table larger.
+func:grow = NIL(GlyphCache->:g, Atlas->:a) never fails {
+    List<GlyphEntry>:live = raw list_init::<GlyphEntry>(g.count + 1i64);
+    int64:i = 0i64;
+    while (i < g.table.count) decreases (g.table.count - i) {
+        if (g.table[i].taken) { if (raw entry_lives(a, g.table[i].value)) { drop list_push(@live, g.table[i]); } }
+        i = i + 1i64;
+    }
+    int64:size = g.table.count;
+    if (2i64 * live.count > size) { size = size * 2i64; }
+    drop empty_table(g, size);
+    i = 0i64;
+    while (i < live.count) decreases (live.count - i) {
+        g.table[raw place_of(g, live[i].font, live[i].what, live[i].color)] = live[i];
+        g.count = g.count + 1i64;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+#[derive(Copy)]
+pub struct:GlyphWish = { int64:font; int64:size; uint32:color; bool:stripes; bool:bold; bool:slanted; };
+
+pub fixed int64:BETWEEN_PIXELS_UP_TO = 3072i64;         // 48 pixels: larger glyphs begin on whole ones
+pub fixed int64:LARGEST_KEPT = 32768i64;                // 512 pixels: a larger glyph is drawn like any outline, only where it can be seen
+fixed int64:LARGEST_COLOURED = 65536i64;                // 1,024 pixels: one with colours that is larger is stretched
+
+func:write_down = GlyphSpot(GlyphCache->:g, Atlas->:a, int64:font, uint64:what, uint32:color, GlyphSpot:v) never fails {
+    if (4i64 * g.count >= 3i64 * g.table.count) { drop grow(g, a); }
+    int64:i = raw place_of(g, font, what, color);
+    if (!g.table[i].taken) { g.count = g.count + 1i64; }
+    g.table[i] = GlyphEntry{ font: font, what: what, color: color, taken: true, value: v };
+    pass v;
+};
+
+// The pixels of a glyph. `part` is 0 to 3: how many quarters of a pixel its origin is behind the beginning of its pixel.
+pub func:find_glyph = GlyphSpot(GlyphCache->:g, Ink->:ink, Atlas->:a, ShapeSession->:fonts, uint32:glyph, int64:part, GlyphWish->:w) never fails {
+    uint64:what = ((glyph => uint64) << 40u64) | ((w.size =>! uint64) << 8u64) | ((part =>! uint64) << 3u64) | (is (w.stripes) : 4u64 : 0u64) | (is (w.bold) : 2u64 : 0u64) | (is (w.slanted) : 1u64 : 0u64);
+    int64:i = raw place_of(g, w.font, what, 0u32);
+    if (g.table[i].taken) {
+        GlyphSpot:v = g.table[i].value;
+        if (v.form == GlyphForm.Blank) { pass v; }
+        if (raw atlas_has(a, v.spot)) { pass v; }
+    }
+    else {
+        int64:j = raw place_of(g, w.font, what, w.color);
+        if (g.table[j].taken) {
+            GlyphSpot:v = g.table[j].value;
+            if (raw atlas_has(a, v.spot)) { pass v; }
+        }
+    }
+    g.made = g.made + 1i64;
+    ColorPart:c = raw draw_color_glyph(@g.colours, fonts, glyph, w.font, w.size, part, w.color);
+    if (c.kind != ColorPartKind.Outline) {
+        // Its place is that of the glyph without a colour, unless the text's own is in it
+        uint32:key = is (c.kind == ColorPartKind.Mixed) : w.color : 0u32;
+        if (raw is_nowhere(c.box)) { pass (raw write_down(g, a, w.font, what, key, BLANK)); }
+        bool:tinted = (c.kind == ColorPartKind.Tinted);
+        int64:width = c.box.x1 - c.box.x0;
+        int64:height = c.box.y1 - c.box.y0;
+        AtlasSpot:s = raw atlas_place(a, is (tinted) : AtlasFormat.Cover : AtlasFormat.Colour, width, height);
+        if (s.page < 0i64) { pass BLANK; }
+        if (tinted) {
+            // Only how much of it there is counts: its colour comes with the text
+            if (g.pixels.len < width * height) { g.pixels = buffer_new(2i64 * (width * height)); }
+            int64:k = 0i64;
+            while (k < width * height) decreases ((width * height) - k) { g.pixels[k] = (g.colours.canvas.pixels[k] >> 24u32) =>! uint8; k = k + 1i64; }
+            discard(raw atlas_write(a, s, g.pixels[0i64...(width * height)], width));
+        }
+        else { discard(raw atlas_write_words(a, s, g.colours.canvas.pixels[0i64...g.colours.canvas.pixels.count], width)); }
+        pass (raw write_down(g, a, w.font, what, key, GlyphSpot{ form: is (tinted) : GlyphForm.Cover : GlyphForm.Colour, spot: s, left: c.box.x0, top: c.box.y0 }));
+    }
+    int64:units = raw units_of_font(fonts, w.font);
+    if (units == 0i64) { pass BLANK; }                      // a font that was closed
+    if (!(raw read_outline(fonts, w.font, glyph, @g.lines))) { pass (raw write_down(g, a, w.font, what, 0u32, BLANK)); }
+    if (w.bold) { drop embolden(@g.lines, (64i64 * units) / 24i64); }
+    Transform:m = raw glyph_matrix(w.size, units, 16i64 * part, 0i64, w.slanted);
+    PixelBox:b = raw ink_outline(ink, g.lines.words[0i64...g.lines.words.count], m, false, PixelBox{ x0: -16384i64, y0: -16384i64, x1: 16384i64, y1: 16384i64 }, w.stripes);
+    if (raw is_nowhere(b)) { pass (raw write_down(g, a, w.font, what, 0u32, BLANK)); }
+    int64:width = b.x1 - b.x0;
+    int64:height = b.y1 - b.y0;
+    AtlasSpot:s = raw atlas_place(a, is (w.stripes) : AtlasFormat.Stripes : AtlasFormat.Cover, width, height);
+    if (s.page < 0i64) { pass BLANK; }
+    int64:stride = is (w.stripes) : 4i64 * width : width;
+    if (g.pixels.len < stride * height) { g.pixels = buffer_new(2i64 * (stride * height)); }
+    if (w.stripes) { discard(raw ink_stripes(ink, b, g.pixels[0i64...(stride * height)], stride)); }
+    else { discard(raw ink_cover(ink, b, g.pixels[0i64...(stride * height)], stride)); }
+    discard(raw atlas_write(a, s, g.pixels[0i64...(stride * height)], stride));
+    pass (raw write_down(g, a, w.font, what, 0u32, GlyphSpot{ form: is (w.stripes) : GlyphForm.Stripes : GlyphForm.Cover, spot: s, left: b.x0, top: b.y0 }));
+};
+
+// A glyph at (x, y), in 64ths of a pixel, after a matrix: from its outline, for this place alone.
+pub func:find_turned_glyph = PlacedSpot(GlyphCache->:g, ShapeCache->:shapes, Atlas->:a, ShapeSession->:fonts, uint32:glyph, int64:font, int64:size, bool:bold, bool:slanted, int64:x, int64:y, Transform:m,
+                                        PixelBox:seen) never fails {
+    int64:units = raw units_of_font(fonts, font);
+    if (units == 0i64) { pass NOT_SEEN; }
+    if (!(raw read_outline(fonts, font, glyph, @g.lines))) { pass NOT_SEEN; }
+    if (bold) { drop embolden(@g.lines, (64i64 * units) / 24i64); }
+    Transform:all = raw affine_then(raw glyph_matrix(size, units, x, y, slanted), m);
+    uint64:key = raw key_two(raw key_two(KEY_START, font, glyph => int64), is (bold) : 1i64 : 0i64, 77i64);
+    fixed int32[]:words = g.lines.words[0i64...g.lines.words.count];
+    PixelBox:b = raw outline_bounds(words, all);
+    if (!(raw boxes_meet(b, seen))) { pass NOT_SEEN; }
+    pass (raw find_shape(shapes, a, words, key, false, all, b, seen));
+};
+
+// The same for one with colours: its picture is turned, a larger one when it is drawn larger. NOT_SEEN when it has none but that of the text.
+pub func:find_turned_colours = PlacedSpot(GlyphCache->:g, Ink->:ink, Atlas->:a, ShapeSession->:fonts, uint32:glyph, GlyphWish->:w, int64:x, int64:y, Transform:m, PixelBox:seen) never fails {
+    AffineResult:back = raw affine_inverse(m);
+    if (!back.ok) { pass NOT_SEEN; }
+    // Its picture may be larger than the text says, or smaller
+    int64:grown = raw higher_of(raw length_of(m.xx >> 10i64, m.xy >> 10i64), raw length_of(m.yx >> 10i64, m.yy >> 10i64));
+    int64:k = 1i64;
+    while ((k < 16i64) && (grown > k << 22i64) && (2i64 * (k * w.size) <= 16384i64)) decreases (16i64 - k) { k = 2i64 * k; }
+    GlyphWish:q = <-w;
+    q.size = raw lower_of(k * w.size, LARGEST_COLOURED);
+    q.stripes = false;
+    GlyphSpot:s = raw find_glyph(g, ink, a, fonts, glyph, 0i64, @q);
+    if (s.form != GlyphForm.Colour) { pass NOT_SEEN; }
+    // From the target to the text, to the glyph's own pixels, and to those of its picture
+    int64:up = (q.size << 32i64) / w.size;
+    int64:down = (w.size << 32i64) / q.size;
+    Transform:to = raw affine_then(back.m, Transform{ xx: up, yx: 0i64, xy: 0i64, yy: up, dx: -(raw product(x << 10i64, up, 32i64, MOST_MOVE)) - (s.left << 16i64), dy: -(raw product(y << 10i64, up, 32i64, MOST_MOVE)) - (s.top << 16i64) });
+    PixelBox:around = raw pixels_around(BoxQ6{ x0: x + (raw product(s.left << 6i64, down, 32i64, FARTHEST)) - 64i64, y0: y + (raw product(s.top << 6i64, down, 32i64, FARTHEST)) - 64i64,
+                                               x1: x + (raw product((s.left + s.spot.w) << 6i64, down, 32i64, FARTHEST)) + 64i64, y1: y + (raw product((s.top + s.spot.h) << 6i64, down, 32i64, FARTHEST)) + 64i64 });
+    PixelBox:b = raw common_box(raw affine_bounds(m, around), seen);
+    if (raw is_nowhere(b)) { pass NOT_SEEN; }
+    int64:n = (b.x1 - b.x0) * (b.y1 - b.y0);
+    AtlasSpot:p = raw atlas_place(a, AtlasFormat.Colour, b.x1 - b.x0, b.y1 - b.y0);
+    if (p.page < 0i64) { pass NOT_SEEN; }
+    if (g.pixels.len < 4i64 * n) { g.pixels = buffer_new(8i64 * n); }
+    if (!(raw turn_spot(a, s.spot, to, true, false, b, g.pixels[0i64...(4i64 * n)]))) { pass NOT_SEEN; }
+    discard(raw atlas_write(a, p, g.pixels[0i64...(4i64 * n)], 4i64 * p.w));
+    pass PlacedSpot{ seen: true, spot: p, x: b.x0, y: b.y0 };
+};

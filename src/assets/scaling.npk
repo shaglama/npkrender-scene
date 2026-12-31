@@ -1,0 +1,130 @@
+mod:scaling;
+
+// Pictures at other sizes, the way a GPU samples them: for the middle of each pixel, between the four nearest ones of the picture, on the numbers as they are stored. Beyond the edge of the part that is
+// taken there is the edge again. Pixels are four bytes, multiplied by alpha.
+use "../contracts/geometry.npk".*;
+
+// Where a pixel of the target takes from: the first of two pixels, and how much of the second one, with 8 fractional bits.
+#[derive(Copy)]
+pub struct:Between = { int64:first; int64:second; uint32:share; };
+// `from` and `to` are the ends of the part, in pixels with 16 fractional bits; the first may be the larger one. `n` pixels are made of it.
+pub func:taken_from = Between(int64:i, int64:n, int64:from, int64:to, bool:smooth) pure never fails {
+    int64:low = (raw lower_of(from, to)) >> 16i64;
+    int64:high = ((raw higher_of(from, to)) + 65535i64) >> 16i64;
+    int64:last = raw higher_of(high - 1i64, low);
+    int64:at = from + ((((2i64 * i) + 1i64) * (to - from)) / (2i64 * n));
+    if (!smooth) { int64:p = raw between(at >> 16i64, low, last); pass Between{ first: p, second: p, share: 0u32 }; }
+    int64:v = at - 32768i64 + 128i64;
+    int64:p = v >> 16i64;
+    pass Between{ first: raw between(p, low, last), second: raw between(p + 1i64, low, last), share: ((v >> 8i64) & 255i64) =>! uint32 };
+};
+
+// Two pixels mixed: all four bytes at once, two in each word.
+func:mix_words = uint64(uint64:a, uint64:b, uint64:share) pure never fails { pass (a *% (256u64 -% share)) +% (b *% share); };
+func:spread_out = uint64(fixed uint8[]:p, int64:at) never fails {
+    pass (p[at] => uint64) | ((p[at + 1i64] => uint64) << 16u64) | ((p[at + 2i64] => uint64) << 32u64) | ((p[at + 3i64] => uint64) << 48u64);
+};
+
+pub struct:Scaler = { List<Between>:columns; };
+pub func:new_scaler = Scaler() never fails { pass Scaler{ columns: raw list_init::<Between>(256i64) }; };
+
+// Makes the pixels `part` of a picture of w x h that shows the part of a source from (from_x0, from_y0) to (from_x1, from_y1). `out` has only these pixels, one row after the other.
+pub func:scale_part = bool(Scaler->:s, fixed uint8[]:source, int64:source_w, int64:source_h, int64:stride, int64:from_x0, int64:from_y0, int64:from_x1, int64:from_y1, int64:w, int64:h, bool:smooth, PixelBox:part, uint8[]:out) never fails {
+    int64:n = part.x1 - part.x0;
+    int64:rows = part.y1 - part.y0;
+    if ((n < 1i64) || (rows < 1i64) || (w < 1i64) || (h < 1i64) || (stride < 4i64 * source_w) || (source.len < ((source_h - 1i64) * stride) + (4i64 * source_w)) || (out.len < 4i64 * (n * rows))) { pass false; }
+    if ((from_x0 < 0i64) || (from_y0 < 0i64) || (from_x1 < 0i64) || (from_y1 < 0i64) || (from_x0 > source_w << 16i64) || (from_x1 > source_w << 16i64) || (from_y0 > source_h << 16i64) || (from_y1 > source_h << 16i64)
+        || (from_x0 == from_x1) || (from_y0 == from_y1)) { pass false; }
+    drop list_clear(@s.columns);
+    int64:x = 0i64;
+    while (x < n) decreases (n - x) { drop list_push(@s.columns, raw taken_from(part.x0 + x, w, from_x0, from_x1, smooth)); x = x + 1i64; }
+    int64:y = 0i64;
+    while (y < rows) decreases (rows - y) {
+        Between:v = raw taken_from(part.y0 + y, h, from_y0, from_y1, smooth);
+        fixed uint8[]:one = source[(v.first * stride)...((v.first * stride) + (4i64 * source_w))];
+        fixed uint8[]:two = source[(v.second * stride)...((v.second * stride) + (4i64 * source_w))];
+        uint8[]:to = out[(4i64 * (y * n))...(4i64 * ((y + 1i64) * n))];
+        uint64:down = v.share => uint64;
+        x = 0i64;
+        while (x < n) decreases (n - x) {
+            Between:u = s.columns[x];
+            uint64:p = raw spread_out(one, 4i64 * u.first);
+            if ((u.share != 0u32) || (down != 0u64)) {
+                // 8 bits of a colour and 8 of each share: rounded once, at the end. Two halves, so that nothing runs into its neighbour
+                uint64:q = raw spread_out(one, 4i64 * u.second);
+                uint64:r = raw spread_out(two, 4i64 * u.first);
+                uint64:t = raw spread_out(two, 4i64 * u.second);
+                uint64:side = u.share => uint64;
+                uint64:low = 0u64;
+                uint64:above = raw mix_words(p, q, side);
+                uint64:below = raw mix_words(r, t, side);
+                int64:k = 0i64;
+                while (k < 4i64) decreases (4i64 - k) {
+                    uint64:shift = (k * 16i64) =>! uint64;
+                    uint64:c = (((above >> shift) & 65535u64) *% (256u64 -% down)) +% (((below >> shift) & 65535u64) *% down);
+                    low = low | (((c +% 32768u64) >> 16u64) << shift);
+                    k = k + 1i64;
+                }
+                p = low;
+            }
+            to[4i64 * x] = (p & 255u64) =>! uint8;
+            to[(4i64 * x) + 1i64] = ((p >> 16u64) & 255u64) =>! uint8;
+            to[(4i64 * x) + 2i64] = ((p >> 32u64) & 255u64) =>! uint8;
+            to[(4i64 * x) + 3i64] = ((p >> 48u64) & 255u64) =>! uint8;
+            x = x + 1i64;
+        }
+        y = y + 1i64;
+    }
+    pass true;
+};
+
+// A picture after a matrix: the pixels `part` of the target. `back` brings a point of it, in pixels, to one of the source, in pixels of that. Outside of
+// `taken`, the pixels of the source that count, there is nothing, and its edges are as soft as a pixel of it; or, with `held`, its edges go on without an end. `size` is 4 bytes for each, or 1 of coverage, which goes into
+// the first of the four that are written.
+pub func:turn_part = bool(fixed uint8[]:source, int64:source_w, int64:source_h, int64:size, PixelBox:taken, Transform:back, bool:smooth, bool:held, PixelBox:part, uint8[]:out) never fails {
+    int64:n = part.x1 - part.x0;
+    int64:rows = part.y1 - part.y0;
+    if ((n < 1i64) || (rows < 1i64) || ((size != 1i64) && (size != 4i64)) || (source.len < size * (source_w * source_h)) || (out.len < 4i64 * (n * rows)) || (taken.x0 < 0i64) || (taken.y0 < 0i64) || (taken.x1 > source_w) || (taken.y1 > source_h)
+        || (raw is_nowhere(taken))) { pass false; }
+    int64:y = 0i64;
+    while (y < rows) decreases (rows - y) {
+        // The middle of the first pixel, in 65536ths of a pixel of the source
+        int64:px = ((2i64 * part.x0) + 1i64) << 15i64;
+        int64:py = ((2i64 * (part.y0 + y)) + 1i64) << 15i64;
+        int64:u = (raw times_q32(back.xx, px)) + (raw times_q32(back.yx, py)) + back.dx;
+        int64:v = (raw times_q32(back.xy, px)) + (raw times_q32(back.yy, py)) + back.dy;
+        int64:du = back.xx >> 16i64;
+        int64:dv = back.xy >> 16i64;
+        int64:x = 0i64;
+        while (x < n) decreases (n - x) {
+            int64:at = 4i64 * ((y * n) + x);
+            int64:uu = u + (raw times_q32(back.xx, x << 16i64));
+            int64:vv = v + (raw times_q32(back.xy, x << 16i64));
+            if (smooth) { uu = uu - 32768i64 + 128i64; vv = vv - 32768i64 + 128i64; }
+            int64:i = uu >> 16i64;
+            int64:j = vv >> 16i64;
+            uint64:side = is (smooth) : ((uu >> 8i64) & 255i64) =>! uint64 : 0u64;
+            uint64:down = is (smooth) : ((vv >> 8i64) & 255i64) =>! uint64 : 0u64;
+            uint64:above = raw mix_words(raw pixel_at(source, source_w, size, taken, held, i, j), raw pixel_at(source, source_w, size, taken, held, i + 1i64, j), side);
+            uint64:below = raw mix_words(raw pixel_at(source, source_w, size, taken, held, i, j + 1i64), raw pixel_at(source, source_w, size, taken, held, i + 1i64, j + 1i64), side);
+            int64:k = 0i64;
+            while (k < 4i64) decreases (4i64 - k) {
+                uint64:shift = (k * 16i64) =>! uint64;
+                uint64:c = (((above >> shift) & 65535u64) *% (256u64 -% down)) +% (((below >> shift) & 65535u64) *% down);
+                out[at + k] = ((c +% 32768u64) >> 16u64) =>! uint8;
+                k = k + 1i64;
+            }
+            x = x + 1i64;
+        }
+        y = y + 1i64;
+    }
+    pass true;
+};
+func:times_q32 = int64(int64:a, int64:b) pure never fails { pass ((((a => int128) * (b => int128)) >> 32i128) =>! int64); };
+func:pixel_at = uint64(fixed uint8[]:source, int64:source_w, int64:size, PixelBox:taken, bool:held, int64:x, int64:y) never fails {
+    int64:i = raw between(x, taken.x0, taken.x1 - 1i64);
+    int64:j = raw between(y, taken.y0, taken.y1 - 1i64);
+    if ((!held) && ((i != x) || (j != y))) { pass 0u64; }
+    if (size == 1i64) { pass (source[(j * source_w) + i] => uint64); }
+    pass (raw spread_out(source, 4i64 * ((j * source_w) + i)));
+};

@@ -1,0 +1,48 @@
+mod:shaders;
+
+// The shaders of widgets: SPIR-V that npkshader has made of a `@gui_fragment`. They are kept here for the device that comes after this one.
+use "../contracts/scene.npk".{ShaderId};
+
+pub struct:ShaderEntry = {
+    int64:id;                       // of the shader that is here, and of the one that was with a minus
+    List<uint32>:words;
+    int64:params_bytes;
+    int64:turn;                     // another number when it is replaced
+};
+pub struct:Shaders = { List<ShaderEntry>:list; };           // the first one is nobody's
+fixed int64:SHADER_SLOTS = 4096i64;
+
+func:no_shader = ShaderEntry(int64:id) never fails { pass ShaderEntry{ id: id, words: raw list_init::<uint32>(1i64), params_bytes: 0i64, turn: 0i64 }; };
+pub func:new_shaders = Shaders() never fails {
+    Shaders:s = Shaders{ list: raw list_init::<ShaderEntry>(1i64) };
+    drop list_push(@s.list, raw no_shader(0i64));
+    pass s;
+};
+pub func:shader_slot = int64(Shaders->:s, ShaderId:shader) never fails {
+    int64:i = shader.id & (SHADER_SLOTS - 1i64);
+    if ((shader.id <= 0i64) || (i >= s.list.count)) { pass 0i64; }
+    pass is (s.list[i].id == shader.id) : i : 0i64;
+};
+// `params_bytes` is how many bytes its parameters have: draw_widget has to give as many. Its number is 0 when there are too many.
+pub func:add_shader = ShaderId(Shaders->:s, fixed uint32[]:spirv, int64:params_bytes) never fails {
+    int64:i = 1i64;
+    while (i < s.list.count) decreases (s.list.count - i) { if (s.list[i].id <= 0i64) { break; } i = i + 1i64; }
+    if (i >= SHADER_SLOTS) { pass ShaderId{ id: 0i64 }; }
+    if (i == s.list.count) { drop list_push(@s.list, raw no_shader(0i64 - i)); }
+    int64:id = SHADER_SLOTS - s.list[i].id;
+    int64:turn = s.list[i].turn + 1i64;
+    s.list[i] = raw no_shader(id);
+    s.list[i].turn = turn;
+    s.list[i].params_bytes = params_bytes;
+    int64:k = 0i64;
+    while (k < spirv.len) decreases (spirv.len - k) { drop list_push(@s.list[i].words, spirv[k]); k = k + 1i64; }
+    pass ShaderId{ id: id };
+};
+pub func:drop_shader = NIL(Shaders->:s, ShaderId:shader) never fails {
+    int64:i = raw shader_slot(s, shader);
+    if (i == 0i64) { pass NIL; }
+    int64:turn = s.list[i].turn + 1i64;
+    s.list[i] = raw no_shader(0i64 - shader.id);
+    s.list[i].turn = turn;
+    pass NIL;
+};

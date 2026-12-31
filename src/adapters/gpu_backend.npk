@@ -1,0 +1,467 @@
+mod:gpu_backend;
+
+// The renderer on the GPU: npkrender-gpu, for the same surfaces and from the same pages as the one on the processor. It may not be there, or be gone at any moment: then every call here fails with
+// EGpuLost, and whoever asked draws with the other one.
+use "../contracts/geometry.npk".*;
+use "../contracts/scene.npk".{Scene, SceneCmd, SceneKind, StreamId};
+use "../contracts/renderer_types.npk".*;
+use "../assets/atlas.npk".*;
+use "../assets/assets.npk".{Assets, is_video};
+use "../glyph/slug_packer.npk".{SlugPages, SLUG_ROW, SLUG_ROWS};
+use "../assets/shaders.npk".{Shaders};
+use "../assets/streams.npk".{Streams, StreamFormat, StreamEntry, VideoMatrix, stream_slot};
+use "../assets/supplies.npk".{Supplies};
+use "../scene/frame_view.npk".{FrameView};
+use "../scene/scene_changes.npk".{Changes};
+use "./gpu_lowering.npk".*;
+use "../../../npkrender-gpu/src/api/gpu_renderer.npk".{GpuRenderer, GpuInitDesc, GpuProgress, GpuCaps, GpuPageId, GpuPageFormat, GpuTargetId, GpuTargetFrame, GpuFrameResult, GpuExternalId, GpuCustomId, GpuVideoColor, GpuVideoMatrix, GpuCounters, GpuVerdict, GpuOutcome, GpuQuality,
+    GpuDmaBufConstraints, GpuDmaBufImage, RectPx, NO_PIXELS, EGpuLost, EGpuRefused, EGpuUnsupported, EGpuOutOfMemory, gpu_init_begin, gpu_init_step, gpu_shutdown, gpu_caps, gpu_set_quality, gpu_is_lost,
+    gpu_next_seed, gpu_fault_text, gpu_page_create, gpu_page_write_rect, gpu_page_write_plane, gpu_external_create, gpu_external_set_frame, gpu_external_destroy, gpu_custom_pipeline_create, gpu_custom_pipeline_destroy, gpu_page_destroy, gpu_target_headless, gpu_target_window, gpu_target_dmabuf, gpu_target_resize, gpu_target_destroy,
+    gpu_target_image, gpu_target_submitted, gpu_target_released, gpu_begin_frame, gpu_render_frame, gpu_cancel_frame, gpu_readback, gpu_counters, gpu_refusal, gpu_driver_pid, refusal_text};
+
+pub struct:GpuSurface = {
+    bool:there;
+    SurfaceKind:kind;
+    GpuWay:way;
+    int64:width; int64:height;
+    GpuTargetId:target;
+    int64:turn;                         // another number whenever its images are others
+    bool:blank;                         // its pixels are nobody's: all of the next picture is drawn
+    // What was drawn into its last frames, the newest first: an image that comes back lacks what came after it
+    RectPx[4]:drawn;
+};
+// What the device has of a stream: the pages of its last frame. `stream` is the one that they are of.
+#[derive(Copy)]
+struct:VideoThere = { int64:stream; int64:turn; StreamFormat:format; int64:width; int64:height; GpuExternalId:external; GpuPageId:page; };
+fixed VideoThere:NO_VIDEO = VideoThere{ stream: 0i64, turn: 0i64, format: StreamFormat.Empty, width: 0i64, height: 0i64, external: GpuExternalId{ id: 0i64 }, page: GpuPageId{ id: 0i64 } };
+// And of a shader. `bad`: it doesn't take it.
+#[derive(Copy)]
+struct:ShaderThere = { int64:shader; int64:turn; GpuCustomId:custom; bool:bad; };
+
+pub struct:GpuBackend = {
+    List<GpuRenderer>:device;           // one, or none
+    bool:ready;                         // everything that it needs has been made
+    bool:software;                      // it is no GPU: the renderer on the processor is faster
+    int64:lower_ns;                     // what it took to make the last description
+    int64:refused;                      // descriptions that it took for wrong, which is a mistake of this library
+    string:why;                         // the last one
+    List<int64>:makes;                  // which make of each page of the atlas there is a copy of. 0 for none
+    GpuLowering:lowering;
+    List<GpuSurface>:surfaces;          // by the numbers that the caller gives them
+    int64:turns;
+    List<VideoThere>:videos;            // by the places of the streams
+    List<ShaderThere>:shaders;          // by those of the shaders
+    List<bool>:drawn_there;             // whether a shader can be used
+    // Of the pages of slug_packer.npk: how many rows ours have, and how many words of them have been brought there
+    int64:curve_rows; int64:band_rows; int64:curves_sent; int64:bands_sent; int64:curves_turn;
+    buffer:bytes;
+};
+func:no_target = GpuSurface() never fails {
+    pass GpuSurface{ there: false, kind: SurfaceKind.Memory, way: GpuWay.Copied, width: 0i64, height: 0i64, target: GpuTargetId{ id: 0i64 }, turn: 0i64, blank: true, drawn: [NO_PIXELS, NO_PIXELS, NO_PIXELS, NO_PIXELS] };
+};
+pub func:gpu_backend = GpuBackend() never fails {
+    pass GpuBackend{ device: raw list_init::<GpuRenderer>(1i64), ready: false, software: false, lower_ns: 0i64, refused: 0i64, why: "", makes: raw list_init::<int64>(8i64), lowering: raw gpu_lowering(),
+                     surfaces: raw list_init::<GpuSurface>(4i64), turns: 0i64, videos: raw list_init::<VideoThere>(1i64), shaders: raw list_init::<ShaderThere>(1i64),
+                     drawn_there: raw list_init::<bool>(1i64), curve_rows: 0i64, band_rows: 0i64, curves_sent: 0i64, bands_sent: 0i64, curves_turn: 0i64, bytes: buffer_new(0i64) };
+};
+
+// The device. The list has it from gpu_start to gpu_stop, and nothing else is ever done to that list; the borrow checker takes the address of an element for one that any call may make worthless, and
+// lets it into no call that waits.
+func:device_of = wild GpuRenderer->(List<GpuRenderer>->:l) never fails { pass ((@(<-l)[0i64]) =>! wild GpuRenderer->); };
+
+// --- Its beginning and end
+
+pub async func:gpu_start = NIL(GpuBackend->:b, GpuInitDesc->:d) {
+    GpuRenderer:r = relay (await gpu_init_begin(d));
+    drop list_truncate(@b.device, 0i64);
+    drop list_push(@b.device, move(r));
+    b.ready = false;
+    pass NIL;
+};
+// One step of what it still has to make. True when that was all.
+pub async func:gpu_step = bool(GpuBackend->:b) {
+    if (b.device.count == 0i64) { fail EGpuLost; }
+    if (b.ready) { pass true; }
+    GpuProgress:p = relay (await gpu_init_step((raw device_of(@b.device)) =>! GpuRenderer->));
+    if (p.ready) { b.software = (raw gpu_caps((raw device_of(@b.device)) =>! GpuRenderer->)).is_software; }
+    b.ready = p.ready;
+    pass p.ready;
+};
+// Whatever state it is in. Nothing of what it had is left.
+pub async func:gpu_stop = NIL(GpuBackend->:b) {
+    int64:i = 0i64;
+    while (i < b.makes.count) decreases (b.makes.count - i) { b.makes[i] = 0i64; b.lowering.pages[i] = 0i64; i = i + 1i64; }
+    i = 0i64;
+    while (i < b.surfaces.count) decreases (b.surfaces.count - i) { b.surfaces[i].there = false; b.surfaces[i].target = GpuTargetId{ id: 0i64 }; i = i + 1i64; }
+    b.ready = false;
+    drop list_clear(@b.videos);
+    drop list_clear(@b.shaders);
+    drop list_clear(@b.drawn_there);
+    drop list_clear(@b.lowering.externals);
+    drop list_clear(@b.lowering.customs);
+    b.lowering.curve_page = 0i64;
+    b.lowering.band_page = 0i64;
+    b.curve_rows = 0i64;
+    b.band_rows = 0i64;
+    if (b.device.count == 0i64) { pass NIL; }
+    Result<NIL>:e = await gpu_shutdown((raw device_of(@b.device)) =>! GpuRenderer->);
+    drop list_truncate(@b.device, 0i64);
+    relay e;
+    pass NIL;
+};
+
+// --- Surfaces
+
+// What the GPU has to know of a surface.
+#[derive(Copy)]
+pub struct:GpuPlace = { SurfaceKind:kind; GpuWay:way; int64:width; int64:height; int64:x_window; int64:fourcc; int64:count; int64[64]:modifiers; };
+pub func:place_of = GpuPlace(SurfaceDesc->:d) never fails {
+    GpuPlace:p = GpuPlace{ kind: d.kind, way: d.way, width: d.width, height: d.height, x_window: d.x_window, fourcc: d.fourcc, count: raw lower_of(d.modifiers.count, 64i64), modifiers: [] };
+    int64:i = 0i64;
+    while (i < p.count) decreases (p.count - i) { p.modifiers[i] = d.modifiers[i]; i = i + 1i64; }
+    pass p;
+};
+pub async func:gpu_attach = NIL(GpuBackend->:b, int64:number, GpuPlace:d) {
+    while (b.surfaces.count <= number) decreases (number + 1i64 - b.surfaces.count) { drop list_push(@b.surfaces, raw no_target()); }
+    if (b.device.count == 0i64) { fail EGpuLost; }
+    if (b.surfaces[number].there) { relay (await gpu_detach(b, number)); }
+    GpuTargetId:t = GpuTargetId{ id: 0i64 };
+    if (d.way == GpuWay.Copied) { t = relay (await gpu_target_headless((raw device_of(@b.device)) =>! GpuRenderer->, d.width, d.height)); }
+    if (d.way == GpuWay.XWindow) { t = relay (await gpu_target_window((raw device_of(@b.device)) =>! GpuRenderer->, d.x_window, d.width, d.height, false)); }
+    if (d.way == GpuWay.Handed) {
+        GpuDmaBufConstraints:c = GpuDmaBufConstraints{ fourcc: d.fourcc, count: d.count, modifiers: d.modifiers };
+        t = relay (await gpu_target_dmabuf((raw device_of(@b.device)) =>! GpuRenderer->, @c, d.width, d.height));
+    }
+    b.surfaces[number] = raw no_target();
+    b.surfaces[number].there = true;
+    b.surfaces[number].kind = d.kind;
+    b.surfaces[number].way = d.way;
+    b.surfaces[number].width = d.width;
+    b.surfaces[number].height = d.height;
+    b.surfaces[number].target = t;
+    drop other_images(b, number);
+    pass NIL;
+};
+pub async func:gpu_detach = NIL(GpuBackend->:b, int64:number) {
+    if ((number < 0i64) || (number >= b.surfaces.count)) { pass NIL; }
+    if (!b.surfaces[number].there) { pass NIL; }
+    b.surfaces[number].there = false;
+    if (b.device.count == 0i64) { pass NIL; }
+    relay (await gpu_target_destroy((raw device_of(@b.device)) =>! GpuRenderer->, b.surfaces[number].target));
+    pass NIL;
+};
+pub func:gpu_is_gone = bool(GpuBackend->:b) never fails { pass is (b.device.count == 0i64) : true : raw gpu_is_lost((raw device_of(@b.device)) =>! GpuRenderer->); };
+pub func:gpu_has = bool(GpuBackend->:b, int64:number) never fails { pass (is ((number < 0i64) || (number >= b.surfaces.count)) : false : b.surfaces[number].there); };
+func:other_images = NIL(GpuBackend->:b, int64:number) never fails { b.turns = b.turns + 1i64; b.surfaces[number].turn = b.turns; b.surfaces[number].blank = true; pass NIL; };
+func:other_size = NIL(GpuBackend->:b, int64:number, int64:width, int64:height) {
+    if ((b.surfaces[number].width == width) && (b.surfaces[number].height == height)) { pass NIL; }
+    relay gpu_target_resize((raw device_of(@b.device)) =>! GpuRenderer->, b.surfaces[number].target, width, height);
+    b.surfaces[number].width = width;
+    b.surfaces[number].height = height;
+    drop other_images(b, number);
+    pass NIL;
+};
+pub func:gpu_forget = NIL(GpuBackend->:b, int64:number) never fails { if (raw gpu_has(b, number)) { b.surfaces[number].blank = true; } pass NIL; };
+
+// --- Pages
+
+func:page_format = GpuPageFormat(AtlasFormat:f) pure never fails { pass (is (f == AtlasFormat.Cover) : GpuPageFormat.R8Unorm : (is (f == AtlasFormat.Stripes) : GpuPageFormat.LcdBgra8 : GpuPageFormat.Bgra8Premul)); };
+
+// Brings the pages that this frame draws from up to date. What is on one that the device has no room for isn't drawn.
+async func:bring_pages = NIL(GpuBackend->:b, Atlas->:a) {
+    int64:i = 0i64;
+    while (i < a.pages.count) decreases (a.pages.count - i) {
+        if (b.makes.count == i) { drop list_push(@b.makes, 0i64); }
+        if (b.lowering.pages.count == i) { drop list_push(@b.lowering.pages, 0i64); }
+        int64:make = is (a.pages[i].bytes.len == 0i64) : 0i64 : a.pages[i].make;
+        if ((b.makes[i] != 0i64) && (b.makes[i] != make)) {
+            discard(raw gpu_page_destroy((raw device_of(@b.device)) =>! GpuRenderer->, GpuPageId{ id: b.lowering.pages[i] }));
+            b.makes[i] = 0i64;
+            b.lowering.pages[i] = 0i64;
+        }
+        if ((make != 0i64) && (a.pages[i].used == a.frame)) {
+            if (b.makes[i] == 0i64) {
+                Result<GpuPageId>:p = await gpu_page_create((raw device_of(@b.device)) =>! GpuRenderer->, raw page_format(a.pages[i].format), a.pages[i].width, a.pages[i].height);
+                if (p.is_error) { if (raw gpu_is_lost((raw device_of(@b.device)) =>! GpuRenderer->)) { fail EGpuLost; } }
+                else { GpuPageId:made = p ?| GpuPageId{ id: 0i64 }; b.makes[i] = make; b.lowering.pages[i] = made.id; drop atlas_owes_all(a, i, 1i64); }
+            }
+            PixelBox:late = raw atlas_owes(a, i, 1i64);
+            if ((b.makes[i] != 0i64) && (!(raw is_nowhere(late)))) {
+                int64:size = raw format_size(a.pages[i].format);
+                int64:stride = a.pages[i].width * size;
+                int64:from = (late.y0 * stride) + (late.x0 * size);
+                relay (await gpu_page_write_rect((raw device_of(@b.device)) =>! GpuRenderer->, GpuPageId{ id: b.lowering.pages[i] }, late.x0, late.y0, late.x1 - late.x0, late.y1 - late.y0, a.pages[i].bytes[from...a.pages[i].bytes.len], stride));
+                drop atlas_paid(a, i, 1i64);
+            }
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// What the pages of curves have got since they were brought here last. Both only grow, by whole rows.
+async func:bring_curves = NIL(GpuBackend->:b, SlugPages->:p) {
+    if (p.curves.count == 0i64) { pass NIL; }
+    if (b.curves_turn != p.turn) { b.curves_sent = 0i64; b.bands_sent = 0i64; b.curves_turn = p.turn; }
+    int64:row = 2i64 * SLUG_ROW;
+    int64:rows = (p.curves.count + row - 1i64) / row;
+    if (rows > b.curve_rows) {
+        b.curve_rows = raw higher_of(rows, raw higher_of(16i64, raw lower_of(2i64 * b.curve_rows, SLUG_ROWS)));
+        GpuPageId:n = relay (await gpu_page_create((raw device_of(@b.device)) =>! GpuRenderer->, GpuPageFormat.SlugCurveRgba16i, SLUG_ROW, b.curve_rows));
+        if (b.lowering.curve_page != 0i64) { discard(raw gpu_page_destroy((raw device_of(@b.device)) =>! GpuRenderer->, GpuPageId{ id: b.lowering.curve_page })); }
+        b.lowering.curve_page = n.id;
+        b.curves_sent = 0i64;
+    }
+    if (p.curves.count > b.curves_sent) {
+        int64:first = b.curves_sent / row;
+        drop rows_as_bytes(@p.curves, first * row, rows * row, @b.bytes);
+        relay (await write_rows(@b.device, GpuPageId{ id: b.lowering.curve_page }, first, rows - first, 8i64 * SLUG_ROW, @b.bytes));
+        b.curves_sent = p.curves.count;
+    }
+    rows = (p.bands.count + SLUG_ROW - 1i64) / SLUG_ROW;
+    if (rows > b.band_rows) {
+        b.band_rows = raw higher_of(rows, raw higher_of(16i64, raw lower_of(2i64 * b.band_rows, SLUG_ROWS)));
+        GpuPageId:n = relay (await gpu_page_create((raw device_of(@b.device)) =>! GpuRenderer->, GpuPageFormat.SlugBandRg16u, SLUG_ROW, b.band_rows));
+        if (b.lowering.band_page != 0i64) { discard(raw gpu_page_destroy((raw device_of(@b.device)) =>! GpuRenderer->, GpuPageId{ id: b.lowering.band_page })); }
+        b.lowering.band_page = n.id;
+        b.bands_sent = 0i64;
+    }
+    if (p.bands.count > b.bands_sent) {
+        int64:first = b.bands_sent / SLUG_ROW;
+        drop rows_as_bytes(@p.bands, first * SLUG_ROW, rows * SLUG_ROW, @b.bytes);
+        relay (await write_rows(@b.device, GpuPageId{ id: b.lowering.band_page }, first, rows - first, 4i64 * SLUG_ROW, @b.bytes));
+        b.bands_sent = p.bands.count;
+    }
+    pass NIL;
+};
+async func:write_rows = NIL(List<GpuRenderer>->:l, GpuPageId:page, int64:first, int64:rows, int64:stride, buffer->:bytes) {
+    relay (await gpu_page_write_rect((raw device_of(l)) =>! GpuRenderer->, page, 0i64, first, SLUG_ROW, rows, (<-bytes)[0i64...(rows * stride)], stride));
+    pass NIL;
+};
+// Words from one place to another, the lower byte first. There may be fewer of them than that: the rest is 0.
+func:rows_as_bytes = NIL(List<uint32>->:w, int64:from, int64:to, buffer->:out) never fails {
+    int64:n = 4i64 * (to - from);
+    if ((<-out).len < n) { <-out = buffer_new(2i64 * n); }
+    int64:i = from;
+    while (i < to) decreases (to - i) {
+        uint32:v = is (i < (<-w).count) : (<-w)[i] : 0u32;
+        int64:at = 4i64 * (i - from);
+        (<-out)[at] = (v & 255u32) =>! uint8;
+        (<-out)[at + 1i64] = ((v >> 8u32) & 255u32) =>! uint8;
+        (<-out)[at + 2i64] = ((v >> 16u32) & 255u32) =>! uint8;
+        (<-out)[at + 3i64] = (v >> 24u32) =>! uint8;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// --- Streams and shaders
+
+func:colors_of = GpuVideoColor(StreamEntry->:e) never fails {
+    pass GpuVideoColor{ matrix: is (e.colors.matrix == VideoMatrix.Bt601) : GpuVideoMatrix.Bt601 : (is (e.colors.matrix == VideoMatrix.Bt709) : GpuVideoMatrix.Bt709 : GpuVideoMatrix.Bt2020),
+                        full_range: e.colors.full_range, center_x: e.colors.center_x, center_y: e.colors.center_y };
+};
+// The videos of a scene whose frames the device doesn't have yet. What it has of streams that are gone goes, too.
+async func:bring_streams = NIL(GpuBackend->:b, Assets->:a, Scene->:s) {
+    int64:i = 0i64;
+    while (i < b.videos.count) decreases (b.videos.count - i) {
+        bool:there = false;
+        if (i < a.streams.list.count) { there = (a.streams.list[i].id == b.videos[i].stream); }
+        if ((!there) && (b.videos[i].stream > 0i64)) {
+            discard(raw gpu_external_destroy((raw device_of(@b.device)) =>! GpuRenderer->, b.videos[i].external));
+            discard(raw gpu_page_destroy((raw device_of(@b.device)) =>! GpuRenderer->, b.videos[i].page));
+            b.videos[i] = NO_VIDEO;
+            b.lowering.externals[i] = 0i64;
+        }
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < s.cmds.count) decreases (s.cmds.count - i) {
+        SceneCmd->:c = @s.cmds[i];
+        i = i + 1i64;
+        if (c.kind != SceneKind.Stream) { continue; }
+        if (!(raw is_video(a, c))) { continue; }
+        int64:n = raw stream_slot(@a.streams, StreamId{ id: c.thing });
+        while (b.videos.count <= n) decreases (n + 1i64 - b.videos.count) { drop list_push(@b.videos, NO_VIDEO); drop list_push(@b.lowering.externals, 0i64); }
+        relay (await bring_frame(b, @a.streams, n));
+    }
+    pass NIL;
+};
+async func:bring_frame = NIL(GpuBackend->:b, Streams->:s, int64:n) {
+    StreamEntry->:e = @s.list[n];
+    VideoThere:q = b.videos[n];
+    if ((q.stream == e.id) && (q.turn == e.turn)) { pass NIL; }
+    if (q.stream == 0i64) {
+        q.external = relay gpu_external_create((raw device_of(@b.device)) =>! GpuRenderer->);
+        q.stream = e.id;
+        b.videos[n] = q;
+        b.lowering.externals[n] = q.external.id;
+    }
+    if ((q.page.id == 0i64) || (q.format != e.format) || (q.width != e.width) || (q.height != e.height)) {
+        GpuPageId:p = relay (await gpu_page_create((raw device_of(@b.device)) =>! GpuRenderer->, is (e.format == StreamFormat.P010) : GpuPageFormat.P010 : GpuPageFormat.Nv12, e.width, e.height));
+        if (q.page.id != 0i64) { discard(raw gpu_page_destroy((raw device_of(@b.device)) =>! GpuRenderer->, q.page)); }
+        q.page = p;
+        q.format = e.format;
+        q.width = e.width;
+        q.height = e.height;
+        b.videos[n] = q;
+    }
+    int64:row = e.width * (is (e.format == StreamFormat.P010) : 2i64 : 1i64);
+    relay (await gpu_page_write_plane((raw device_of(@b.device)) =>! GpuRenderer->, q.page, 1i64, e.first[0i64...(row * e.height)], row));
+    relay (await gpu_page_write_plane((raw device_of(@b.device)) =>! GpuRenderer->, q.page, 2i64, e.second[0i64...(row * (e.height / 2i64))], row));
+    discard(raw gpu_external_set_frame((raw device_of(@b.device)) =>! GpuRenderer->, q.external, q.page, raw colors_of(e)));
+    q.turn = e.turn;
+    b.videos[n] = q;
+    pass NIL;
+};
+
+// Makes the pipeline of one shader that the device doesn't have yet, which can take long: never while a frame waits. False when there was none.
+pub async func:gpu_compile_next = bool(GpuBackend->:b, Shaders->:s) {
+    int64:i = 1i64;
+    while (i < s.list.count) decreases (s.list.count - i) {
+        while (b.shaders.count <= i) decreases (i + 1i64 - b.shaders.count) {
+            drop list_push(@b.shaders, ShaderThere{ shader: 0i64, turn: 0i64, custom: GpuCustomId{ id: 0i64 }, bad: false });
+            drop list_push(@b.drawn_there, false);
+            drop list_push(@b.lowering.customs, 0i64);
+        }
+        ShaderThere:q = b.shaders[i];
+        int64:id = s.list[i].id;
+        if ((q.shader == id) && (q.turn == s.list[i].turn)) { i = i + 1i64; continue; }
+        if ((q.shader <= 0i64) && (id <= 0i64)) { i = i + 1i64; continue; }
+        if (q.custom.id != 0i64) { discard(raw gpu_custom_pipeline_destroy((raw device_of(@b.device)) =>! GpuRenderer->, q.custom)); }
+        b.drawn_there[i] = false;
+        b.lowering.customs[i] = 0i64;
+        b.shaders[i] = ShaderThere{ shader: id, turn: s.list[i].turn, custom: GpuCustomId{ id: 0i64 }, bad: true };
+        if (id <= 0i64) { i = i + 1i64; continue; }
+        Result<GpuCustomId>:e = await gpu_custom_pipeline_create((raw device_of(@b.device)) =>! GpuRenderer->, s.list[i].words[0i64...s.list[i].words.count], s.list[i].params_bytes);
+        if (e.is_error) { if (raw gpu_is_gone(b)) { fail EGpuLost; } pass true; }
+        GpuCustomId:made = e ?| GpuCustomId{ id: 0i64 };
+        b.shaders[i].custom = made;
+        b.shaders[i].bad = false;
+        b.lowering.customs[i] = made.id;
+        b.drawn_there[i] = true;
+        pass true;
+    }
+    pass false;
+};
+
+// --- Frames
+
+func:end_of = FrameEnd(GpuOutcome:o) pure never fails {
+    pick (o) {
+        (GpuOutcome.Ready, GpuOutcome.Presented) { pass FrameEnd.Shown; },
+        (GpuOutcome.NoFreeImage, GpuOutcome.TimedOut) { pass FrameEnd.Busy; },
+        (GpuOutcome.Skipped) { pass FrameEnd.Hidden; },
+        (GpuOutcome.NeedsResize) { pass FrameEnd.OtherSize; },
+        (GpuOutcome.SurfaceLost) { pass FrameEnd.Gone; }
+    }
+};
+func:joined = RectPx(RectPx:a, PixelBox:b) pure never fails {
+    PixelBox:r = raw joined_box(PixelBox{ x0: a.x0, y0: a.y0, x1: a.x1, y1: a.y1 }, b);
+    pass RectPx{ x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1 };
+};
+func:what_changed = RectPx(Changes->:g, int64:width, int64:height) never fails {
+    if (g.everything) { pass RectPx{ x0: 0i64, y0: 0i64, x1: width, y1: height }; }
+    RectPx:r = NO_PIXELS;
+    int64:i = 0i64;
+    while (i < g.boxes.count) decreases (g.boxes.count - i) { r = raw joined(r, g.boxes[i]); i = i + 1i64; }
+    pass r;
+};
+
+// Draws a frame, and shows it. Refused when it can't draw this scene, or not on this surface: the other renderer has to.
+pub async func:gpu_draw = FrameResult(GpuBackend->:b, int64:number, Scene->:s, FrameView->:v, Supplies->:u, Changes->:g, Assets->:a, List<PixelBox>->:damage) {
+    FrameResult:r = FrameResult{ became: FrameEnd.Refused, drawn_by: RendererKind.Gpu, picture: NO_BUFFER };
+    if (!(raw gpu_has(b, number))) { pass r; }
+    relay (await bring_streams(b, a, s));
+    int64:began = mono_now();
+    if (!(raw sort_for_gpu(@b.lowering, a, s, v, u))) { pass r; }
+    b.lower_ns = mono_now() - began;
+    relay other_size(b, number, s.width, s.height);
+    relay (await bring_pages(b, @a.atlas));
+    relay (await bring_curves(b, @a.slugs));
+    began = mono_now();
+    drop write_for_gpu(@b.lowering, a, s, v, u);
+    b.lower_ns = b.lower_ns + (mono_now() - began);
+    GpuTargetFrame:t = relay (await gpu_begin_frame((raw device_of(@b.device)) =>! GpuRenderer->, b.surfaces[number].target));
+    if (t.outcome != GpuOutcome.Ready) { r.became = raw end_of(t.outcome); pass r; }
+    if ((t.width != s.width) || (t.height != s.height)) { drop gpu_cancel_frame((raw device_of(@b.device)) =>! GpuRenderer->); r.became = FrameEnd.OtherSize; pass r; }
+    // An image that comes back lacks what was drawn since it was seen last
+    RectPx:now = raw what_changed(g, s.width, s.height);
+    if (b.surfaces[number].blank) { now = RectPx{ x0: 0i64, y0: 0i64, x1: s.width, y1: s.height }; }
+    RectPx:again = now;
+    int64:i = 0i64;
+    while (i + 1i64 < t.age) decreases (t.age - i) {
+        RectPx:q = is (i < 4i64) : b.surfaces[number].drawn[i & 3i64] : RectPx{ x0: 0i64, y0: 0i64, x1: s.width, y1: s.height };
+        again = raw joined(again, PixelBox{ x0: q.x0, y0: q.y0, x1: q.x1, y1: q.y1 });
+        i = i + 1i64;
+        if (i > 4i64) { break; }
+    }
+    b.lowering.d.repaint = again;
+    Result<GpuFrameResult>:e = await gpu_render_frame((raw device_of(@b.device)) =>! GpuRenderer->, @b.lowering.d);
+    if (e.is_error) {
+        if (raw gpu_is_lost((raw device_of(@b.device)) =>! GpuRenderer->)) { fail EGpuLost; }
+        drop gpu_cancel_frame((raw device_of(@b.device)) =>! GpuRenderer->);
+        b.refused = b.refused + 1i64;
+        b.why = string_concat(raw refusal_text((raw gpu_refusal((raw device_of(@b.device)) =>! GpuRenderer->)).why), "");
+        pass r;
+    }
+    GpuFrameResult:q = e ?! EGpuLost;
+    r.became = raw end_of(q.outcome);
+    if (r.became != FrameEnd.Shown) { pass r; }
+    i = 3i64;
+    while (i > 0i64) decreases i { b.surfaces[number].drawn[i] = b.surfaces[number].drawn[i - 1i64]; i = i - 1i64; }
+    b.surfaces[number].drawn[0i64] = now;
+    b.surfaces[number].blank = false;
+    drop list_push(damage, PixelBox{ x0: q.drawn.x0, y0: q.drawn.y0, x1: q.drawn.x1, y1: q.drawn.y1 });
+    if (q.image >= 0i64) { r.picture = FrameBuffer{ kind: BufferKind.Handed, slot: q.image, turn: b.surfaces[number].turn, file: -1i64, file_bytes: 0i64, offset: 0i64, width: s.width, height: s.height, stride: 0i64 }; }
+    pass r;
+};
+
+// The pixels of the last frame of a surface that isn't handed over: four bytes each, blue first. This waits for the GPU.
+pub async func:gpu_read = bool(GpuBackend->:b, int64:number, uint8[]:out) {
+    if ((!(raw gpu_has(b, number))) || (b.device.count == 0i64)) { pass false; }
+    if ((b.surfaces[number].blank) || (out.len < 4i64 * (b.surfaces[number].width * b.surfaces[number].height))) { pass false; }
+    relay (await gpu_readback((raw device_of(@b.device)) =>! GpuRenderer->, b.surfaces[number].target, out));
+    pass true;
+};
+// The same into the first `n` bytes of a buffer.
+pub async func:gpu_read_back = NIL(GpuBackend->:b, int64:number, buffer->:out, int64:n) {
+    if ((b.device.count == 0i64) || ((<-out).len < n)) { fail EGpuLost; }
+    relay (await gpu_readback((raw device_of(@b.device)) =>! GpuRenderer->, b.surfaces[number].target, (<-out)[0i64...n]));
+    pass NIL;
+};
+// For the device that comes after this one.
+pub func:gpu_seed = int64(GpuBackend->:b) never fails { pass is (b.device.count == 0i64) : 0i64 : raw gpu_next_seed((raw device_of(@b.device)) =>! GpuRenderer->); };
+// What a validation layer has said of the calls of npkrender-gpu, where there is one.
+pub async func:gpu_complaints = int64(GpuBackend->:b) {
+    if (b.device.count == 0i64) { pass 0i64; }
+    GpuCounters:c = relay (await gpu_counters((raw device_of(@b.device)) =>! GpuRenderer->));
+    pass c.errors + c.warnings;
+};
+// The process that its driver runs in, or 0.
+pub func:gpu_process = int64(GpuBackend->:b) never fails { pass is (b.device.count == 0i64) : 0i64 : raw gpu_driver_pid((raw device_of(@b.device)) =>! GpuRenderer->); };
+pub func:gpu_blurs = NIL(GpuBackend->:b, bool:blurs) never fails {
+    if (b.device.count > 0i64) { drop gpu_set_quality((raw device_of(@b.device)) =>! GpuRenderer->, is (blurs) : GpuQuality.Full : GpuQuality.NoBlur); }
+    int64:i = 0i64;
+    while (i < b.surfaces.count) decreases (b.surfaces.count - i) { b.surfaces[i].blank = true; i = i + 1i64; }
+    pass NIL;
+};
+// What the host does with the images of a surface that it shows itself.
+pub func:gpu_shown = NIL(GpuBackend->:b, int64:number, int64:image) never fails {
+    if ((!(raw gpu_has(b, number))) || (b.device.count == 0i64)) { pass NIL; }
+    Result<NIL>:e = gpu_target_submitted((raw device_of(@b.device)) =>! GpuRenderer->, b.surfaces[number].target, image);
+    if (e.is_error) { }
+    pass NIL;
+};
+pub func:gpu_released = NIL(GpuBackend->:b, int64:number, int64:image) never fails {
+    if ((!(raw gpu_has(b, number))) || (b.device.count == 0i64)) { pass NIL; }
+    Result<NIL>:e = gpu_target_released((raw device_of(@b.device)) =>! GpuRenderer->, b.surfaces[number].target, image);
+    if (e.is_error) { }
+    pass NIL;
+};
+pub func:gpu_image = GpuDmaBufImage(GpuBackend->:b, int64:number, int64:image) never fails {
+    GpuDmaBufImage:none = GpuDmaBufImage{ file: -1i64, fourcc: 0i64, modifier: 0i64, width: 0i64, height: 0i64, planes: 0i64, offset: [], pitch: [] };
+    if ((!(raw gpu_has(b, number))) || (b.device.count == 0i64)) { pass none; }
+    Result<GpuDmaBufImage>:e = gpu_target_image((raw device_of(@b.device)) =>! GpuRenderer->, b.surfaces[number].target, image);
+    pass (e ?| none);
+};

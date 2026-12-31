@@ -1,0 +1,81 @@
+mod:ramps;
+
+// The colours of a gradient as a row of 1,024, which both renderers take them from.
+use "../contracts/geometry.npk".*;
+use "../contracts/scene.npk".{Scene, SceneGradient, SceneStop};
+use "../scene/scene_builder.npk".{premultiplied};
+use "../../../npkrender-fb/src/contracts/primitives_fb.npk".{GradientStopQ16};
+use "../../../npkrender-fb/src/kernels/gradient_blend_simd.npk".{build_gradient_ramp_1024};
+use "../../../npkimg/src/color/srgb_lut.npk".{SRGB8_TO_LINEAR_Q16, linear_q16_to_srgb8};
+
+pub fixed int64:RAMP_COLOURS = 1024i64;
+pub struct:Ramp = { List<uint32>:colours; bool:solid; List<GradientStopQ16>:stops; };        // `solid`: none of them is translucent
+pub func:new_ramp = Ramp() never fails {
+    Ramp:r = Ramp{ colours: raw list_init::<uint32>(1024i64), solid: false, stops: raw list_init::<GradientStopQ16>(4i64) };
+    while (r.colours.count < RAMP_COLOURS) decreases (RAMP_COLOURS - r.colours.count) { drop list_push(@r.colours, 0u32); }
+    pass r;
+};
+
+func:light_of = int64(uint32:c, uint32:shift) never fails { pass SRGB8_TO_LINEAR_Q16[((c >> shift) & 255u32) => int64] => int64; };
+// Two colours mixed as light: `t` of 65536 parts of the second.
+func:mixed_light = uint32(uint32:a, uint32:b, int64:t) never fails {
+    int64:alpha = ((((a >> 24u32) => int64) * (65536i64 - t)) + (((b >> 24u32) => int64) * t) + 32768i64) >> 16i64;
+    uint32:out = (alpha =>! uint32) << 24u32;
+    int64:k = 0i64;
+    while (k < 3i64) decreases (3i64 - k) {
+        uint32:shift = (8i64 * k) =>! uint32;
+        int64:v = (((raw light_of(a, shift)) * (65536i64 - t)) + ((raw light_of(b, shift)) * t) + 32768i64) >> 16i64;
+        out = out | (((raw linear_q16_to_srgb8(v =>! uint32)) => uint32) << shift);
+        k = k + 1i64;
+    }
+    pass out;
+};
+
+// The same row as build_gradient_ramp_1024 makes, but light is mixed.
+func:mix_light = NIL(Ramp->:r) never fails {
+    int64:last = r.stops.count - 1i64;
+    int64:k = 0i64;                     // the stop before the colour
+    int64:i = 0i64;
+    while (i < RAMP_COLOURS) decreases (RAMP_COLOURS - i) {
+        int64:at = (64i64 * i) + 32i64;
+        while (k < last) decreases (last - k) { if (r.stops[k + 1i64].offset > at) { break; } k = k + 1i64; }
+        GradientStopQ16:a = r.stops[k];
+        uint32:c = a.color;
+        if ((k < last) && (at > a.offset)) {
+            GradientStopQ16:b = r.stops[k + 1i64];
+            c = raw mixed_light(a.color, b.color, ((at - a.offset) << 16i64) / (b.offset - a.offset));
+        }
+        r.colours[i] = raw premultiplied(c);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Makes the row for a gradient, times an opacity from 0 to 255.
+pub func:make_ramp = NIL(Scene->:s, SceneGradient->:g, int64:opacity, Ramp->:r) never fails {
+    drop list_clear(@r.stops);
+    r.solid = (opacity >= 255i64);
+    int64:i = 0i64;
+    while (i < g.count) decreases (g.count - i) {
+        SceneStop:t = s.stops[g.from + i];
+        if ((t.color >> 24u32) != 255u32) { r.solid = false; }
+        drop list_push(@r.stops, GradientStopQ16{ offset: t.offset, color: t.color });
+        i = i + 1i64;
+    }
+    if (g.linear_light) { drop mix_light(r); } else { discard(raw build_gradient_ramp_1024(r.stops[0i64...r.stops.count], false, r.colours[0i64...RAMP_COLOURS])); }
+    if (opacity >= 255i64) { pass NIL; }
+    i = 0i64;
+    while (i < RAMP_COLOURS) decreases (RAMP_COLOURS - i) { r.colours[i] = raw faded(r.colours[i], opacity); i = i + 1i64; }
+    pass NIL;
+};
+
+// A colour that is multiplied by alpha, times an opacity from 0 to 255.
+pub func:faded = uint32(uint32:c, int64:opacity) pure never fails {
+    if (opacity >= 255i64) { pass c; }
+    uint32:k = (raw higher_of(opacity, 0i64)) =>! uint32;
+    uint32:a = (((c >> 24u32) *% k) +% 128u32);
+    uint32:r = ((((c >> 16u32) & 255u32) *% k) +% 128u32);
+    uint32:g = ((((c >> 8u32) & 255u32) *% k) +% 128u32);
+    uint32:b = (((c & 255u32) *% k) +% 128u32);
+    pass (((a +% (a >> 8u32)) >> 8u32) << 24u32) | (((r +% (r >> 8u32)) >> 8u32) << 16u32) | (((g +% (g >> 8u32)) >> 8u32) << 8u32) | ((b +% (b >> 8u32)) >> 8u32);
+};

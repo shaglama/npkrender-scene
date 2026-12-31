@@ -1,0 +1,251 @@
+mod:bench;
+
+// How long an IDE takes: 2560 x 1440 pixels, some 3,500 glyphs, panels, tabs, a list of files, and text that is typed. Arguments: how many frames, a font for code, one for everything else, the driver of the GPU or
+// "", and its environment. The answer is a line for each case with numbers of nanoseconds.
+use "../src/contracts/geometry.npk".*;
+use "../src/contracts/scene.npk".*;
+use "../src/contracts/renderer_types.npk".*;
+use "../src/scene/scene_builder.npk".*;
+use "../src/assets/assets.npk".*;
+use "../src/api/scene_renderer.npk".*;
+use "../src/api/frame_stats.npk".*;
+use "../../npktext-shape/src/api/npktext_shape_api.npk".{FaceId, FontId, VariationAxisCoord, face_open, font_create, ShapeNoSlot, ShapeStaleHandle, ShapeBadFont, ShapeTooLarge, ShapeBadRange};
+use "../../npktext-shape/src/sfnt/metrics_cmap.npk".{nominal_glyph};
+use "./batch.npk".{load_file, FileBytes, write_full, STDOUT};
+use "./words.npk".*;
+
+fixed int64:W = 2560i64;
+fixed int64:H = 1440i64;
+
+struct:Ide = { SceneRenderer:r; Scene:s; SurfaceId:window; FontId:code; FontId:text; List<RunGlyph>:run; List<uint32>:letters; Out:o; int64:glyphs; int64:typed; };
+
+func:box = BoxQ6(int64:x, int64:y, int64:w, int64:h) pure never fails { pass BoxQ6{ x0: x << 6i64, y0: y << 6i64, x1: (x + w) << 6i64, y1: (y + h) << 6i64 }; };
+func:plain_quad = NIL(Scene->:s, int64:x, int64:y, int64:w, int64:h, uint32:color, int64:corner) never fails {
+    QuadStyle:q = raw filled(color);
+    q.radii = Corners{ top_left: corner << 6i64, top_right: corner << 6i64, bottom_right: corner << 6i64, bottom_left: corner << 6i64 };
+    drop draw_quad(s, raw box(x, y, w, h), q);
+    pass NIL;
+};
+// `n` letters, always the same ones for the same `seed`. `advance` is in 64ths of a pixel.
+func:letters = NIL(Ide->:u, bool:code, int64:x, int64:y, int64:n, int64:seed, int64:advance, uint32:color) never fails {
+    drop list_clear(@u.run);
+    int64:at = 0i64;
+    int64:v = (seed * 7919i64) + 13i64;
+    int64:half = u.letters.count / 2i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        v = ((v * 1103515i64) + 12345i64) & 2147483647i64;
+        drop list_push(@u.run, RunGlyph{ glyph: u.letters[((v >> 8i64) % half) + (is (code) : 0i64 : half)], x: at, y: 0i64 });
+        at = at + advance;
+        i = i + 1i64;
+    }
+    u.glyphs = u.glyphs + n;
+    FontId:f = is (code) : u.code : u.text;
+    int64:count = u.run.count;
+    drop draw_glyphs(@u.s, f.i, is (code) : 896i64 : 832i64, PointQ6{ x: x << 6i64, y: y << 6i64 }, u.run[0i64...count], 1792i64, TextStyle{ color: color, stripes: false, bold: false, slanted: false });
+    pass NIL;
+};
+
+// The whole window. `typed` letters stand in the line that is written; the text of the editor is in a slot of the caller's when `sliding`.
+func:build = NIL(Ide->:u, uint32:paper, bool:sliding) never fails {
+    Scene->:s = @u.s;
+    u.glyphs = 0i64;
+    drop begin_scene(s, W, H, 120i64, paper);
+    drop plain_quad(s, 0i64, 0i64, W, 36i64, 4280361249u32, 0i64);
+    int64:i = 0i64;
+    while (i < 7i64) decreases (7i64 - i) {
+        drop plain_quad(s, 310i64 + (170i64 * i), 4i64, 164i64, 32i64, is (i == 2i64) : 4280163870u32 : 4281150765u32, 6i64);
+        drop letters(u, false, 330i64 + (170i64 * i), 25i64, 14i64, i, 448i64, 4291611852u32);
+        i = i + 1i64;
+    }
+    // The list of files
+    drop plain_quad(s, 0i64, 36i64, 300i64, 1380i64, 4280624421u32, 0i64);
+    i = 0i64;
+    while (i < 52i64) decreases (52i64 - i) {
+        if (i == 11i64) { drop plain_quad(s, 4i64, 44i64 + (26i64 * i), 292i64, 24i64, 4278998136u32, 4i64); }
+        drop plain_quad(s, 14i64 + (12i64 * (i % 3i64)), 49i64 + (26i64 * i), 14i64, 14i64, 4283215696u32 + ((i * 4111i64) =>! uint32), 3i64);
+        drop letters(u, false, 36i64 + (12i64 * (i % 3i64)), 61i64 + (26i64 * i), 10i64 + (i % 7i64), 100i64 + i, 448i64, 4291611852u32);
+        i = i + 1i64;
+    }
+    // The editor: 66 lines
+    discard(raw open_clip(s, raw box(300i64, 36i64, 1760i64, 1380i64), SQUARE));
+    if (sliding) { SceneSlot:q = STAY; q.kind = SlotKind.Host; q.host = 0i64; drop open_slot(s, q); }
+    i = 0i64;
+    while (i < 68i64) decreases (68i64 - i) {
+        int64:y = 56i64 + (20i64 * i);
+        drop letters(u, true, 312i64, y, 3i64, i, 538i64, 4286940549u32);
+        if (i % 9i64 != 4i64) {
+            int64:x = 360i64 + (34i64 * (i % 5i64));
+            drop letters(u, true, x, y, 6i64, 500i64 + i, 538i64, 4283866326u32);
+            drop letters(u, true, x + 60i64, y, 12i64 + (i % 8i64), 600i64 + i, 538i64, 4292138196u32);
+            drop letters(u, true, x + 240i64, y, 9i64 + (i % 5i64), 700i64 + i, 538i64, 4291727736u32);
+            if (i % 3i64 == 0i64) { drop letters(u, true, x + 380i64, y, 22i64, 800i64 + i, 538i64, 4285176149u32); }
+        }
+        i = i + 1i64;
+    }
+    if (sliding) { drop close_slot(s); }
+    // The line that is written, and the cursor behind it
+    drop plain_quad(s, 356i64, 36i64 + (20i64 * 25i64), 1700i64, 20i64, 520093695u32, 0i64);
+    drop letters(u, true, 360i64, 51i64 + (20i64 * 25i64), 10i64 + u.typed, 7i64, 538i64, 4294967295u32);
+    SceneSlot:blink = STAY;
+    blink.kind = SlotKind.Blink;
+    drop open_slot(s, blink);
+    drop plain_quad(s, 361i64 + (((10i64 + u.typed) * 538i64) >> 6i64), 38i64 + (20i64 * 25i64), 2i64, 16i64, 4294967295u32, 0i64);
+    drop close_slot(s);
+    drop close_clip(s);
+    // What the file has in it, and the line at the bottom
+    drop plain_quad(s, 2060i64, 36i64, 500i64, 1380i64, 4280624421u32, 0i64);
+    i = 0i64;
+    while (i < 44i64) decreases (44i64 - i) {
+        drop plain_quad(s, 2080i64, 60i64 + (30i64 * i), 16i64, 16i64, 4284900966u32, 8i64);
+        drop letters(u, false, 2106i64, 73i64 + (30i64 * i), 16i64 + (i % 9i64), 900i64 + i, 448i64, 4291611852u32);
+        i = i + 1i64;
+    }
+    drop plain_quad(s, 0i64, 1416i64, W, 24i64, 4278221516u32, 0i64);
+    drop letters(u, false, 12i64, 1433i64, 60i64, 3i64, 448i64, 4294967295u32);
+    // A menu
+    drop draw_shadow(s, raw box(900i64, 600i64, 420i64, 300i64), ShadowStyle{ radii: Corners{ top_left: 512i64, top_right: 512i64, bottom_right: 512i64, bottom_left: 512i64 }, dx: 0i64, dy: 512i64, spread: 0i64, sigma: 768i64, color: 2147483648u32,
+                                                                                           inset: false });
+    drop plain_quad(s, 900i64, 600i64, 420i64, 300i64, 4281019179u32, 8i64);
+    i = 0i64;
+    while (i < 11i64) decreases (11i64 - i) {
+        if (i == 1i64) { drop plain_quad(s, 904i64, 604i64 + (26i64 * i), 412i64, 26i64, 4278998136u32, 4i64); }
+        drop letters(u, false, 930i64, 622i64 + (26i64 * i), 20i64 + (i % 5i64), 1000i64 + i, 448i64, 4293717228u32);
+        i = i + 1i64;
+    }
+    discard(raw end_scene(s));
+    pass NIL;
+};
+
+struct:Times = { List<int64>:v; };
+func:middle = int64(List<int64>->:l, int64:part) never fails {
+    int64:n = (<-l).count;
+    if (n == 0i64) { pass 0i64; }
+    int64:i = 1i64;
+    while (i < n) decreases (n - i) {
+        int64:v = (<-l)[i];
+        int64:k = i;
+        while (k > 0i64) decreases k { if ((<-l)[k - 1i64] <= v) { break; } (<-l)[k] = (<-l)[k - 1i64]; k = k - 1i64; }
+        (<-l)[k] = v;
+        i = i + 1i64;
+    }
+    pass (<-l)[(part * (n - 1i64)) / 100i64];
+};
+func:put_number = NIL(Out->:o, int64:v) never fails {
+    if (v < 0i64) { drop put_byte(o, 45u8); drop put_number(o, -v); pass NIL; }
+    if (v >= 10i64) { drop put_number(o, v / 10i64); }
+    drop put_byte(o, ((v % 10i64) + 48i64) =>! uint8);
+    pass NIL;
+};
+
+#[derive(Copy)]
+enum:Doing = { Blink; Type; Slide; Everything; };
+// `n` frames in which this happens. A line of the answer: the case, who drew, and of the middle frame and of the slowest hundredth: building the scene, looking, supplying, describing, drawing, all of it; and
+// how many batches, commands and glyphs there were.
+async func:measure = NIL(Ide->:u, string:name, Doing:doing, int64:n) {
+    List<int64>[7]:t = [raw list_init::<int64>(8i64), raw list_init::<int64>(8i64), raw list_init::<int64>(8i64), raw list_init::<int64>(8i64), raw list_init::<int64>(8i64), raw list_init::<int64>(8i64), raw list_init::<int64>(8i64)];
+    bool:sliding = (doing == Doing.Slide);
+    u.typed = 0i64;
+    drop build(u, 4280163870u32, sliding);
+    FrameResult:q = relay (await draw_scene(@u.r, u.window, @u.s, 0i64));
+    int64:i = 0i64;
+    int64:unchanged = 0i64;
+    while (i < n) decreases (n - i) {
+        i = i + 1i64;
+        int64:began = mono_now();
+        if (doing == Doing.Type) { u.typed = i % 60i64; drop build(u, 4280163870u32, false); }
+        if (doing == Doing.Everything) { drop build(u, 4280163870u32 + ((i & 1i64) =>! uint32), false); }
+        if (doing == Doing.Slide) { drop set_host_slot(@u.r, u.window, 0i64, raw move_by(0i64, -(((3i64 * i) % 300i64) << 6i64), 120i64)); }
+        int64:built = mono_now();
+        q = relay (await draw_scene(@u.r, u.window, @u.s, i * 500000000i64));
+        int64:over = mono_now();
+        if (q.became != FrameEnd.Shown) { unchanged = unchanged + 1i64; continue; }
+        FrameStats:f = u.r.stats;
+        drop list_push(@t[0i64], built - began);
+        drop list_push(@t[1i64], f.look_ns);
+        drop list_push(@t[2i64], f.supply_ns);
+        drop list_push(@t[3i64], f.lower_ns);
+        drop list_push(@t[4i64], f.draw_ns);
+        drop list_push(@t[5i64], over - began);
+    }
+    drop put_text(@u.o, string_bytes(name));
+    if (q.drawn_by == RendererKind.Gpu) { drop put_text(@u.o, string_bytes(" Gpu")); } else { drop put_text(@u.o, string_bytes(" Processor")); }
+    int64:k = 0i64;
+    while (k < 6i64) decreases (6i64 - k) {
+        drop put_byte(@u.o, 32u8);
+        int64:m = raw middle(@t[k], 50i64);
+        drop put_number(@u.o, m);
+        drop put_byte(@u.o, 32u8);
+        m = raw middle(@t[k], 99i64);
+        drop put_number(@u.o, m);
+        k = k + 1i64;
+    }
+    int64[5]:rest = [u.r.stats.batches, u.s.cmds.count, u.glyphs, unchanged, u.r.stats.damage];
+    k = 0i64;
+    while (k < 5i64) decreases (5i64 - k) { drop put_byte(@u.o, 32u8); drop put_number(@u.o, rest[k]); k = k + 1i64; }
+    drop put_byte(@u.o, 10u8);
+    pass NIL;
+};
+
+async func:open_font = FontId(Ide->:u, string:name) {
+    FileBytes:file = raw load_file(name);
+    FaceId:face = relay face_open(@u.r.assets.fonts, move(file.bytes), 0i32);
+    VariationAxisCoord[1]:none = [];
+    FontId:f = relay font_create(@u.r.assets.fonts, face, none[0i64...0i64]);
+    int64:c = 33i64;
+    while (c < 127i64) decreases (127i64 - c) { Result<uint32>:g = nominal_glyph(@u.r.assets.fonts, face, c =>! uint32); drop list_push(@u.letters, g ?| 1u32); c = c + 1i64; }
+    pass f;
+};
+func:arg = string(cstring[]:argv, int64:i) never fails { if (i >= argv.len) { pass ""; } pass (string_from_bytes(argv[i].ptr, argv[i].len)); };
+func:number = int64(string:t) never fails { fixed uint8[]:b = string_bytes(t); int64:n = 0i64; int64:i = 0i64; while (i < b.len) decreases (b.len - i) { n = (n * 10i64) + (b[i] => int64) - 48i64; i = i + 1i64; } pass n; };
+
+async func:run = NIL(cstring[]:argv) {
+    int64:n = raw number(raw arg(argv, 1i64));
+    Ide:u = Ide{ r: raw scene_renderer(RendererPolicy.OnlyGpu, DEFAULT_ASSET_LIMITS), s: raw new_scene(), window: NO_SURFACE, code: FontId{ i: 0i64 }, text: FontId{ i: 0i64 }, run: raw list_init::<RunGlyph>(128i64),
+                 letters: raw list_init::<uint32>(200i64), o: raw out_make(), glyphs: 0i64, typed: 0i64 };
+    FontId:f = relay (await open_font(@u, raw arg(argv, 2i64)));
+    u.code = f;
+    f = relay (await open_font(@u, raw arg(argv, 3i64)));
+    u.text = f;
+    if (string_byte_length(raw arg(argv, 4i64)) > 0i64) {
+        GpuSetup:g = raw gpu_setup(raw arg(argv, 4i64));
+        g.env = string_concat(raw arg(argv, 5i64), "");
+        g.cache_dir = string_concat(raw arg(argv, 6i64), "");
+        drop use_gpu(@u.r, move(g));
+        bool:more = true;
+        while (more) unbounded { more = relay (await work_ahead(@u.r, 0i64)); }
+    }
+    SurfaceId:w = relay (await open_surface(@u.r, raw surface_desc(SurfaceKind.Memory, W, H)));
+    u.window = w;
+    relay (await measure(@u, "blink", Doing.Blink, n));
+    relay (await measure(@u, "type", Doing.Type, n));
+    relay (await measure(@u, "slide", Doing.Slide, n));
+    relay (await measure(@u, "everything", Doing.Everything, n));
+    discard(raw write_full(STDOUT, u.o.bytes[0i64...u.o.n]));
+    relay (await end_renderer(@u.r));
+    pass NIL;
+};
+async func:main = int32(cstring[]:argv) { Result<NIL>:r = await run(argv); exit (is (r.is_error) : 3i32 : 0i32); };
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (DeadlineExceeded, ShapeNoSlot, ShapeStaleHandle, ShapeBadFont, ShapeTooLarge, ShapeBadRange) { exit 100i32; },
+        (EGpuUnsupported, EGpuLost, EGpuRefused, EGpuOutOfMemory, EVkUnsupported, EVkDeviceLost, EVkOutOfMemory, EVkFailed, EVkContextLost, EVkBadUse, EVkBadPipeline, EDriverSpawn, EDriverFault,
+         EDriverDeadline, EDriverProtocol, EDriverError, EBridgePoisoned, ERingFull, EShmCreate, EShmSeal, EShmMap, BadPath) { exit 101i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

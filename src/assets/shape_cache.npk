@@ -1,0 +1,46 @@
+mod:shape_cache;
+
+// Outlines as coverage on the pages of the atlas. One that only moves by whole pixels, or that comes back, isn't drawn again.
+use "../contracts/geometry.npk".*;
+use "./atlas.npk".*;
+use "./ink.npk".*;
+use "./spot_table.npk".*;
+
+#[derive(Copy)]
+pub struct:PlacedSpot = { bool:seen; AtlasSpot:spot; int64:x; int64:y; };       // where the upper left pixel of the spot goes
+pub fixed PlacedSpot:NOT_SEEN = PlacedSpot{ seen: false, spot: NO_SPOT, x: 0i64, y: 0i64 };
+
+pub struct:ShapeCache = { SpotTable:table; Ink:ink; buffer:pixels; int64:made; };
+pub func:shape_cache = ShapeCache() never fails { pass ShapeCache{ table: raw spot_table(256i64), ink: raw new_ink(), pixels: buffer_new(4096i64), made: 0i64 }; };
+
+pub fixed int64:LARGEST_WHOLE = 1024i64;                // an outline that is larger is drawn only where it can be seen
+
+// The coverage of an outline after a matrix. `outline` is a key of its words, `bounds` where it is, and `seen` where it can be seen at all.
+pub func:find_shape = PlacedSpot(ShapeCache->:c, Atlas->:a, fixed int32[]:words, uint64:outline, bool:even_odd, Transform:m, PixelBox:bounds, PixelBox:seen) never fails {
+    int64:dx = m.dx >> 16i64;
+    int64:dy = m.dy >> 16i64;
+    Transform:own = m;
+    own.dx = m.dx & 65535i64;
+    own.dy = m.dy & 65535i64;
+    PixelBox:part = EVERYWHERE;
+    if ((bounds.x1 - bounds.x0 > LARGEST_WHOLE) || (bounds.y1 - bounds.y0 > LARGEST_WHOLE)) { part = raw moved_box(raw common_box(bounds, seen), -dx, -dy); }
+    if (raw is_nowhere(part)) { pass NOT_SEEN; }
+    SpotKey:k = raw with_number(raw with_number(EMPTY_KEY, outline =>! int64), (words.len << 1i64) | (is (even_odd) : 1i64 : 0i64));
+    k = raw with_number(raw with_number(raw with_number(raw with_number(k, own.xx), own.yx), own.xy), own.yy);
+    k = raw with_number(k, (own.dx << 32i64) | own.dy);
+    k = raw with_number(raw with_number(k, (part.x0 << 32i64) + part.y0), (part.x1 << 32i64) + part.y1);
+    FoundSpot:f = raw find_spot(@c.table, a, k);
+    if (f.known) { pass PlacedSpot{ seen: !f.blank, spot: f.spot, x: f.left + dx, y: f.top + dy }; }
+    c.made = c.made + 1i64;
+    PixelBox:b = raw ink_outline(@c.ink, words, own, even_odd, part, false);
+    int64:w = b.x1 - b.x0;
+    int64:h = b.y1 - b.y0;
+    if (raw is_nowhere(b)) { drop keep_spot(@c.table, a, k, NO_SPOT, 0i64, 0i64); pass NOT_SEEN; }
+    AtlasSpot:s = raw atlas_place(a, AtlasFormat.Cover, w, h);
+    if (s.page < 0i64) { pass NOT_SEEN; }
+    if (c.pixels.len < w * h) { c.pixels = buffer_new(2i64 * (w * h)); }
+    discard(raw ink_cover_into(@c.ink, b, @c.pixels, w * h, w));
+    discard(raw atlas_write(a, s, c.pixels[0i64...(w * h)], w));
+    drop keep_spot(@c.table, a, k, s, b.x0, b.y0);
+    pass PlacedSpot{ seen: true, spot: s, x: b.x0 + dx, y: b.y0 + dy };
+};

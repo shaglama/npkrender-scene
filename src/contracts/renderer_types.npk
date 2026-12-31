@@ -1,0 +1,82 @@
+mod:renderer_types;
+
+// What a host and the renderer have to agree on: which renderer draws, where pictures go, and what became of a frame. Nothing here names a window system's protocol: a frame leaves as a FrameBuffer, and
+// the host shows it.
+use "./geometry.npk".*;
+
+#[derive(Copy)]
+pub enum:RendererKind = { Processor; Gpu; };                // npkrender-fb, npkrender-gpu
+#[derive(Copy)]
+pub enum:RendererPolicy = {
+    Automatic;                  // the processor at first, and the GPU as soon as there is one that is worth it
+    OnlyGpu;                    // whatever the GPU is; and the processor when it is lost
+    OnlyProcessor;
+};
+
+#[derive(Copy)]
+pub struct:SurfaceId = { int64:id; };                       // a window, a menu, a screen
+pub fixed SurfaceId:NO_SURFACE = SurfaceId{ id: 0i64 };
+
+// --- Where a surface's pictures go
+
+#[derive(Copy)]
+pub enum:SurfaceKind = {
+    Memory;                     // of this program: read_surface gives the pixels
+    Shared;                     // buffers in shared memory, which the host hands to a window system: wl_shm, or MIT-SHM of an X server
+    Screen;                     // a screen without a window system, by DRM/KMS
+};
+// `gpu` says how the GPU gets its pictures there, where it can.
+#[derive(Copy)]
+pub enum:GpuWay = {
+    Copied;                     // read back into the same shared memory: always right, and slower
+    XWindow;                    // it presents to a window of an X server by itself
+    Handed;                     // DMA-BUF images, which the host hands over like the shared memory: zwp_linux_dmabuf_v1, or a screen
+};
+pub struct:SurfaceDesc = {
+    SurfaceKind:kind;
+    GpuWay:way;
+    int64:width; int64:height;
+    bool:see_through;           // something behind it shines through where the picture has an alpha below 255. Else its alpha is never looked at
+    int64:x_window;
+    int64:fourcc; List<int64>:modifiers;                    // what the window system takes of DMA-BUF images
+    int64:screen_fd;            // of a DRM device that is open already, or -1 for `screen_path`
+    string:screen_path;
+};
+pub func:surface_desc = SurfaceDesc(SurfaceKind:kind, int64:width, int64:height) never fails {
+    pass SurfaceDesc{ kind: kind, way: GpuWay.Copied, width: width, height: height, see_through: false, x_window: 0i64, fourcc: 0i64, modifiers: raw list_init::<int64>(1i64), screen_fd: -1i64,
+                      screen_path: "/dev/dri/card0" };
+};
+
+// --- What became of a frame
+
+#[derive(Copy)]
+pub enum:FrameEnd = {
+    Shown;                      // it is in `picture`, or on its way to the screen
+    Unchanged;                  // nothing is different: the host has the picture already
+    Busy;                       // the window system has all buffers, or the screen has not shown the last frame. Draw again when it has. What has changed is not lost
+    Hidden;                     // there is nothing to be drawn on just now: the window has no size, or the screen belongs to another session
+    OtherSize;                  // the window has another size than the surface
+    Gone;                       // the window or the screen is no more
+    Refused;                    // the scene has a fault
+};
+
+#[derive(Copy)]
+pub enum:BufferKind = {
+    None;                       // nothing for the host to do
+    Shared;                     // `slot` of a file with shared memory
+    Handed;                     // the image `slot` of the surface: gpu_image has its file
+};
+// What the host attaches to the window. It says surface_shown when it has done that, and surface_released when the window system doesn't need it any more.
+#[derive(Copy)]
+pub struct:FrameBuffer = {
+    BufferKind:kind;
+    int64:slot;
+    int64:turn;                 // another number whenever the slot is in another file, or elsewhere in it: then the host makes a new object of it, and asks surface_image again
+    int64:file;                 // the file descriptor. It belongs to the surface
+    int64:file_bytes;
+    int64:offset; int64:width; int64:height; int64:stride;
+};
+pub fixed FrameBuffer:NO_BUFFER = FrameBuffer{ kind: BufferKind.None, slot: -1i64, turn: 0i64, file: -1i64, file_bytes: 0i64, offset: 0i64, width: 0i64, height: 0i64, stride: 0i64 };
+
+#[derive(Copy)]
+pub struct:FrameResult = { FrameEnd:became; RendererKind:drawn_by; FrameBuffer:picture; };         // what is different from the picture before is in `damage` of the renderer

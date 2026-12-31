@@ -1,0 +1,313 @@
+mod:scene_changes;
+
+// Which pixels are different from those of the frame before, found by comparing what both show. The same commands in the same order, wherever they lie in their scenes, change nothing; for all others it's
+// where they were, and where they are. When a part of the picture has only moved, like the text of a page that is scrolled, the pixels can be moved, too, instead of being drawn again.
+use "../contracts/geometry.npk".*;
+use "../contracts/scene.npk".*;
+use "../assets/keys.npk".*;
+use "./frame_view.npk".*;
+
+// What is kept of a command until the next frame.
+#[derive(Copy)]
+struct:ShownCommand = {
+    uint64:key;
+    uint64:loose;               // the same without where its slot is
+    PixelBox:box;
+    PixelBox:pane;              // what the clips around its slot leave
+    int64:slot;
+    bool:solid;                 // it fills its box with one opaque colour
+};
+pub struct:Past = { int64:width; int64:height; uint32:paper; bool:there; List<ShownCommand>:shown; List<SlotNow>:slots; };
+pub func:no_past = Past() never fails { pass Past{ width: 0i64, height: 0i64, paper: 0u32, there: false, shown: raw list_init::<ShownCommand>(16i64), slots: raw list_init::<SlotNow>(4i64) }; };
+
+pub struct:Changes = {
+    bool:everything;
+    List<PixelBox>:boxes;
+    // The pixels of `pane` have moved by (dx, dy), and `boxes` are what isn't right after that. For a renderer that can't move pixels, all of the pane has changed
+    bool:scrolled; PixelBox:pane; int64:dx; int64:dy;
+    // While they are looked for
+    List<ShownCommand>:next;
+    List<int64>:heads; List<int64>:after;       // the commands of the frame before by their key: the first one, and for each the next one
+    List<int64>:mate; List<int64>:tails; List<int64>:before;
+    List<bool>:kept;
+};
+pub func:changes = Changes() never fails {
+    pass Changes{ everything: true, boxes: raw list_init::<PixelBox>(16i64), scrolled: false, pane: NOWHERE, dx: 0i64, dy: 0i64, next: raw list_init::<ShownCommand>(16i64), heads: raw list_init::<int64>(16i64),
+                  after: raw list_init::<int64>(16i64), mate: raw list_init::<int64>(16i64), tails: raw list_init::<int64>(16i64), before: raw list_init::<int64>(16i64), kept: raw list_init::<bool>(16i64) };
+};
+
+func:is_solid = bool(SceneCmd->:c, SlotNow:n, SeenClip->:k) never fails {
+    pass ((c.kind == SceneKind.Quad) && (c.gradient < 0i64) && ((c.color >> 24u32) == 255u32) && (c.border_color == 0u32) && (n.opacity == 255i64) && (raw only_moves(n.m)) && (!k.round)
+          && ((c.radii.top_left | c.radii.top_right | c.radii.bottom_right | c.radii.bottom_left) == 0i64));
+};
+
+// What the clips of this slot itself do, and the first one around it that is of another.
+#[derive(Copy)]
+struct:Around = { uint64:key; int64:clip; };
+func:look_around = Around(Scene->:s, int64:clip, int64:slot, uint64:key) never fails {
+    uint64:k = key;
+    int64:i = clip;
+    while (i > 0i64) decreases i {
+        SceneClip->:c = @s.clips[i];
+        if (c.slot != slot) { pass Around{ key: k, clip: i }; }
+        k = raw key_two(raw key_two(k, c.box.x0, c.box.y0), c.box.x1, c.box.y1);
+        if (c.round) { k = raw key_two(raw key_two(k, c.edge.x0, c.edge.y0), c.edge.x1, c.edge.y1); }
+        if (c.round) { k = raw key_two(raw key_two(k, c.radii.top_left, c.radii.top_right), c.radii.bottom_right, c.radii.bottom_left); }
+        if (c.parent >= i) { pass Around{ key: k, clip: 0i64 }; }
+        i = c.parent;
+    }
+    pass Around{ key: k, clip: 0i64 };
+};
+
+func:gather = NIL(Scene->:s, FrameView->:v, List<ShownCommand>->:out) never fails {
+    drop list_clear(out);
+    int64:i = 0i64;
+    while (i < v.cmds.count) decreases (v.cmds.count - i) {
+        Seen:q = v.cmds[i];
+        if ((q.key != 0u64) && (!(raw is_nowhere(q.box)))) {
+            SceneCmd->:c = @s.cmds[i];
+            ShownCommand:r = ShownCommand{ key: q.key, loose: q.key, box: q.box, pane: NOWHERE, slot: c.slot, solid: raw is_solid(c, v.slots[c.slot], @v.clips[c.clip]) };
+            if ((c.slot > 0i64) && (c.kind != SceneKind.Layer) && (c.kind != SceneKind.Mask)) {
+                Around:a = raw look_around(s, c.clip, c.slot, raw key_two(raw key_two(c.key, c.bounds.x0, c.bounds.y0), c.bounds.x1, c.bounds.y1));
+                r.loose = raw key_with(a.key, 5u64);
+                r.pane = v.clips[a.clip].box;
+            }
+            drop list_push(out, r);
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:note = NIL(Changes->:g, PixelBox:b) never fails { if (!(raw is_nowhere(b))) { drop list_push(@g.boxes, b); } pass NIL; };
+
+// --- Finding what has moved
+
+struct:Move = { int64:slot; PixelBox:pane; int64:dx; int64:dy; };
+
+// The slot that most of the picture has moved with, by whole pixels. 0 for none.
+func:find_move = Move(Past->:p, Scene->:s, FrameView->:v, List<ShownCommand>->:next) never fails {
+    Move:none = Move{ slot: 0i64, pane: NOWHERE, dx: 0i64, dy: 0i64 };
+    Move:best = none;
+    int64:most = 0i64;
+    int64:n = raw lower_of(p.slots.count, v.slots.count);
+    int64:i = 1i64;
+    while (i < n) decreases (n - i) {
+        SlotNow:a = p.slots[i];
+        SlotNow:b = v.slots[i];
+        i = i + 1i64;
+        int64:dx = b.m.dx - a.m.dx;
+        int64:dy = b.m.dy - a.m.dy;
+        if (((dx | dy) == 0i64) || (((dx | dy) & 65535i64) != 0i64) || (!(raw only_moves(a.m))) || (!(raw only_moves(b.m))) || (a.opacity != 255i64) || (b.opacity != 255i64)) { continue; }
+        // All that it moves has to be seen through the same opening, before and after
+        PixelBox:pane = NOWHERE;
+        int64:count = 0i64;
+        bool:one = true;
+        int64:k = 0i64;
+        while ((k < (<-next).count) && one) decreases ((<-next).count - k) {
+            ShownCommand->:q = @(<-next)[k];
+            if ((q.slot == i - 1i64)) { if (count == 0i64) { pane = q.pane; } else if (!(raw same_box(pane, q.pane))) { one = false; } count = count + 1i64; }
+            k = k + 1i64;
+        }
+        k = 0i64;
+        while ((k < p.shown.count) && one) decreases (p.shown.count - k) {
+            ShownCommand->:q = @p.shown[k];
+            if ((q.slot == i - 1i64)) { if (!(raw same_box(pane, q.pane))) { one = false; } }
+            k = k + 1i64;
+        }
+        if ((!one) || (count == 0i64) || (raw is_nowhere(raw common_box(pane, raw moved_box(pane, dx >> 16i64, dy >> 16i64))))) { continue; }
+        int64:area = (pane.x1 - pane.x0) * (pane.y1 - pane.y0);
+        if (area > most) { most = area; best = Move{ slot: i - 1i64, pane: pane, dx: dx >> 16i64, dy: dy >> 16i64 }; }
+    }
+    if (best.slot == 0i64) { pass none; }
+    // In a layer it has been mixed with what is behind it already
+    int64:i2 = 0i64;
+    int64:until = -1i64;
+    while (i2 < s.cmds.count) decreases (s.cmds.count - i2) {
+        if ((s.cmds[i2].kind == SceneKind.Layer) || (s.cmds[i2].kind == SceneKind.Mask)) { until = raw higher_of(until, v.mates[i2]); }
+        if ((s.cmds[i2].slot == best.slot) && (i2 <= until)) { pass none; }
+        i2 = i2 + 1i64;
+    }
+    pass best;
+};
+
+// --- Comparing
+
+func:match_key = uint64(ShownCommand->:q, int64:slot) never fails { pass (is ((slot > 0i64) && (q.slot == slot)) : q.loose : q.key); };
+
+func:room = NIL(List<int64>->:l, int64:n, int64:value) never fails {
+    drop list_clear(l);
+    while (l.count < n) decreases (n - l.count) { drop list_push(l, value); }
+    pass NIL;
+};
+
+// Fills g.mate: for each command of the new frame the one of the frame before that is the same, or -1. Those that are kept are in the same order in both, and there are as many as can be.
+func:compare = NIL(Past->:p, Changes->:g, int64:slot) never fails {
+    int64:m = p.shown.count;
+    int64:n = g.next.count;
+    drop room(@g.mate, n, -1i64);
+    // Mostly nearly everything is the same: the beginning and the end cost only a look
+    int64:first = 0i64;
+    while ((first < m) && (first < n)) decreases (n - first) {
+        if ((raw match_key(@p.shown[first], slot)) != (raw match_key(@g.next[first], slot))) { break; }
+        g.mate[first] = first;
+        first = first + 1i64;
+    }
+    int64:last = 0i64;                  // how many at the end
+    while ((first + last < m) && (first + last < n)) decreases (n - last) {
+        if ((raw match_key(@p.shown[m - 1i64 - last], slot)) != (raw match_key(@g.next[n - 1i64 - last], slot))) { break; }
+        g.mate[n - 1i64 - last] = m - 1i64 - last;
+        last = last + 1i64;
+    }
+    int64:old_n = m - first - last;
+    int64:new_n = n - first - last;
+    if ((old_n == 0i64) || (new_n == 0i64)) { pass NIL; }
+    // Those between by their keys
+    int64:size = 16i64;
+    while (size < 2i64 * old_n) decreases ((2i64 * old_n) - size) { size = size * 2i64; }
+    drop room(@g.heads, size, -1i64);
+    drop room(@g.after, old_n, -1i64);
+    int64:i = old_n;
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        int64:h = ((raw match_key(@p.shown[first + i], slot)) & ((size - 1i64) =>! uint64)) =>! int64;
+        g.after[i] = g.heads[h];
+        g.heads[h] = i;
+    }
+    // Each takes the first one that nobody has taken yet; then the longest row of them that goes up is what stays
+    drop list_clear(@g.tails);
+    drop room(@g.before, new_n, -1i64);
+    i = 0i64;
+    while (i < new_n) decreases (new_n - i) {
+        uint64:key = raw match_key(@g.next[first + i], slot);
+        int64:h = (key & ((size - 1i64) =>! uint64)) =>! int64;
+        int64:at = g.heads[h];
+        int64:prior = -1i64;
+        while (at >= 0i64) unbounded {
+            if ((raw match_key(@p.shown[first + at], slot)) == key) { break; }
+            prior = at;
+            at = g.after[at];
+        }
+        if (at >= 0i64) {
+            if (prior < 0i64) { g.heads[h] = g.after[at]; } else { g.after[prior] = g.after[at]; }
+            g.mate[first + i] = first + at;
+            // The shortest row that this one can't go on with is where it belongs
+            int64:low = 0i64;
+            int64:high = g.tails.count;
+            while (low < high) decreases (high - low) {
+                int64:middle = (low + high) / 2i64;
+                if (g.mate[first + g.tails[middle]] < first + at) { low = middle + 1i64; } else { high = middle; }
+            }
+            g.before[i] = is (low == 0i64) : -1i64 : g.tails[raw higher_of(low - 1i64, 0i64)];
+            if (low == g.tails.count) { drop list_push(@g.tails, i); } else { g.tails[low] = i; }
+        }
+        i = i + 1i64;
+    }
+    int64:row = is (g.tails.count == 0i64) : -1i64 : g.tails[raw higher_of(g.tails.count - 1i64, 0i64)];
+    i = new_n;
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        if (i == row) { row = g.before[i]; } else { g.mate[first + i] = -1i64; }
+    }
+    pass NIL;
+};
+
+func:fill_kept = NIL(Changes->:g, int64:n) never fails {
+    drop list_clear(@g.kept);
+    while (g.kept.count < n) decreases (n - g.kept.count) { drop list_push(@g.kept, false); }
+    int64:i = 0i64;
+    while (i < g.mate.count) decreases (g.mate.count - i) { if (g.mate[i] >= 0i64) { g.kept[g.mate[i]] = true; } i = i + 1i64; }
+    pass NIL;
+};
+
+// Notes everything that isn't right after the pane has moved. False when that isn't worth it, or can't be done.
+func:note_moved = bool(Past->:p, Changes->:g, Move->:w) never fails {
+    // Behind what moves there has to be one colour: it looks the same wherever it is
+    int64:base = -1i64;
+    int64:i = 0i64;
+    while (i < g.next.count) decreases (g.next.count - i) {
+        ShownCommand->:q = @g.next[i];
+        if (q.slot == w.slot) { break; }
+        if (q.solid && (raw box_has(q.box, w.pane)) && (g.mate[i] >= 0i64)) { base = i; }
+        i = i + 1i64;
+    }
+    if (base < 0i64) { pass false; }
+    PixelBox:left = raw common_box(w.pane, raw moved_box(w.pane, w.dx, w.dy));
+    int64:lost = 0i64;
+    // What lies over it, and doesn't move with it: its copy has to go, and it has to be there again itself
+    i = base + 1i64;
+    while (i < g.next.count) decreases (g.next.count - i) {
+        ShownCommand->:q = @g.next[i];
+        if (g.mate[i] < 0i64) { drop note(g, q.box); }
+        else if ((q.slot != w.slot) && (raw boxes_meet(q.box, w.pane))) {
+            PixelBox:here = raw common_box(q.box, w.pane);
+            PixelBox:copy = raw common_box(raw moved_box(here, w.dx, w.dy), w.pane);
+            drop note(g, here);
+            drop note(g, copy);
+            lost = lost + ((here.x1 - here.x0) * (here.y1 - here.y0));
+        }
+        i = i + 1i64;
+    }
+    if (2i64 * lost > (w.pane.x1 - w.pane.x0) * (w.pane.y1 - w.pane.y0)) { pass false; }
+    i = 0i64;
+    while (i < base) decreases (base - i) { if (g.mate[i] < 0i64) { drop note(g, g.next[i].box); } i = i + 1i64; }
+    drop fill_kept(g, p.shown.count);
+    i = 0i64;
+    while (i < p.shown.count) decreases (p.shown.count - i) {
+        ShownCommand->:q = @p.shown[i];
+        if (!g.kept[i]) {
+            if (q.slot != w.slot) { drop note(g, q.box); }
+            drop note(g, raw common_box(raw moved_box(raw common_box(q.box, w.pane), w.dx, w.dy), w.pane));
+        }
+        i = i + 1i64;
+    }
+    // What comes into view
+    if (w.dy > 0i64) { drop note(g, PixelBox{ x0: w.pane.x0, y0: w.pane.y0, x1: w.pane.x1, y1: left.y0 }); }
+    if (w.dy < 0i64) { drop note(g, PixelBox{ x0: w.pane.x0, y0: left.y1, x1: w.pane.x1, y1: w.pane.y1 }); }
+    if (w.dx > 0i64) { drop note(g, PixelBox{ x0: w.pane.x0, y0: w.pane.y0, x1: left.x0, y1: w.pane.y1 }); }
+    if (w.dx < 0i64) { drop note(g, PixelBox{ x0: left.x1, y0: w.pane.y0, x1: w.pane.x1, y1: w.pane.y1 }); }
+    g.scrolled = true;
+    g.pane = w.pane;
+    g.dx = w.dx;
+    g.dy = w.dy;
+    pass true;
+};
+
+// What is different since `p`, the last frame that was drawn. `may_scroll` when the renderer can move pixels.
+pub func:find_changes = NIL(Past->:p, Scene->:s, FrameView->:v, bool:may_scroll, Changes->:g) never fails {
+    drop list_clear(@g.boxes);
+    g.scrolled = false;
+    g.everything = ((!p.there) || (p.width != s.width) || (p.height != s.height) || (p.paper != s.paper));
+    drop gather(s, v, @g.next);
+    if (g.everything) { pass NIL; }
+    if (may_scroll) {
+        Move:w = raw find_move(p, s, v, @g.next);
+        if (w.slot > 0i64) {
+            drop compare(p, g, w.slot);
+            if (raw note_moved(p, g, @w)) { pass NIL; }
+            drop list_clear(@g.boxes);
+        }
+    }
+    drop compare(p, g, 0i64);
+    int64:i = 0i64;
+    while (i < g.next.count) decreases (g.next.count - i) { if (g.mate[i] < 0i64) { drop note(g, g.next[i].box); } i = i + 1i64; }
+    drop fill_kept(g, p.shown.count);
+    i = 0i64;
+    while (i < p.shown.count) decreases (p.shown.count - i) { if (!g.kept[i]) { drop note(g, p.shown[i].box); } i = i + 1i64; }
+    pass NIL;
+};
+
+// The frame that was looked at last is the one that the next is compared with.
+pub func:keep_past = NIL(Past->:p, Scene->:s, FrameView->:v, Changes->:g) never fails {
+    p.there = true;
+    p.width = s.width;
+    p.height = s.height;
+    p.paper = s.paper;
+    drop list_clear(@p.shown);
+    int64:i = 0i64;
+    while (i < g.next.count) decreases (g.next.count - i) { drop list_push(@p.shown, g.next[i]); i = i + 1i64; }
+    drop list_clear(@p.slots);
+    i = 0i64;
+    while (i < v.slots.count) decreases (v.slots.count - i) { drop list_push(@p.slots, v.slots[i]); i = i + 1i64; }
+    pass NIL;
+};

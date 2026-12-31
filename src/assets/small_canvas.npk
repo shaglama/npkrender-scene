@@ -1,0 +1,73 @@
+mod:small_canvas;
+
+// A little scene of outlines drawn into words, for what is kept as pixels: colour glyphs, and shadows that turn. npkrender-fb draws it, whoever shows the pixels later.
+use "../contracts/geometry.npk".*;
+use "../contracts/renderer_types.npk".*;
+use "../contracts/scene.npk".*;
+use "../adapters/fb_backend.npk".*;
+use "../scene/frame_view.npk".*;
+use "../scene/scene_changes.npk".*;
+use "../scene/scene_builder.npk".{end_scene};
+use "./atlas.npk".*;
+use "./shape_cache.npk".*;
+use "./supplies.npk".*;
+
+pub struct:SmallCanvas = {
+    FbBackend:processor;
+    Atlas:atlas;
+    ShapeCache:shapes;
+    FrameView:view;
+    Supplies:supplies;
+    Changes:changes;
+    List<PixelBox>:damage;
+    int64:width; int64:height;          // of what it draws into
+    List<uint32>:pixels;                // of the last picture, one row after the other
+};
+pub func:small_canvas = SmallCanvas() never fails {
+    pass SmallCanvas{ processor: raw fb_backend(), atlas: raw new_atlas(512i64, 67108864i64), shapes: raw shape_cache(), view: raw frame_view(), supplies: raw no_supplies(), changes: raw changes(),
+                      damage: raw list_init::<PixelBox>(1i64), width: 0i64, height: 0i64, pixels: raw list_init::<uint32>(1024i64) };
+};
+
+// The size of the memory that is drawn into: a little more than is needed, so that the next picture needs no other one.
+func:some_more = int64(int64:v) pure never fails { pass (v + 31i64) & -32i64; };
+
+// Draws a scene of outlines, layers and shadows. Afterwards `pixels` has its width times its height words, 0xAARRGGBB, multiplied by alpha. False for one with a fault, or that is too large.
+pub func:draw_small = bool(SmallCanvas->:k, Scene->:s) never fails {
+    drop list_clear(@k.pixels);
+    if (((raw end_scene(s)) != SceneFault.None) || (s.width < 1i64) || (s.height < 1i64) || (s.width > 4096i64) || (s.height > 4096i64)) { pass false; }
+    int64:w = s.width;
+    int64:h = s.height;
+    s.width = raw some_more(w);
+    s.height = raw some_more(h);
+    if ((s.width != k.width) || (s.height != k.height)) {
+        SurfaceDesc:d = raw surface_desc(SurfaceKind.Memory, s.width, s.height);
+        d.see_through = true;
+        if (!(raw fb_attach(@k.processor, 0i64, @d))) { k.width = 0i64; pass false; }
+        k.width = s.width;
+        k.height = s.height;
+    }
+    SlotNow[1]:nobody = [SLOT_RESTS];
+    drop look_at(s, nobody[0i64...0i64], 0i64, @k.view);
+    k.changes.everything = true;
+    k.changes.scrolled = false;
+    drop list_clear(@k.changes.boxes);
+    drop list_clear(@k.damage);
+    drop next_atlas_frame(@k.atlas);
+    drop list_clear(@k.supplies.blits);
+    drop list_clear(@k.supplies.first);
+    int64:i = 0i64;
+    while (i < s.cmds.count) decreases (s.cmds.count - i) {
+        drop list_push(@k.supplies.first, k.supplies.blits.count);
+        SceneCmd->:c = @s.cmds[i];
+        if ((c.kind == SceneKind.Shape) && (!(raw is_nowhere(k.view.cmds[i].box)))) {
+            drop supply_outline(@k.shapes, @k.atlas, s.outlines[c.from...(c.from + c.count)], c.outline, c.even_odd, c.matrix, k.view.slots[c.slot], k.view.cmds[i].box, @k.supplies);
+        }
+        i = i + 1i64;
+    }
+    drop list_push(@k.supplies.first, k.supplies.blits.count);
+    FrameResult:r = raw fb_draw(@k.processor, 0i64, s, @k.view, @k.supplies, @k.changes, @k.atlas, @k.damage);
+    if (r.became != FrameEnd.Shown) { pass false; }
+    int64:y = 0i64;
+    while (y < h) decreases (h - y) { drop fb_row(@k.processor, 0i64, y, w, @k.pixels); y = y + 1i64; }
+    pass (k.pixels.count == w * h);
+};

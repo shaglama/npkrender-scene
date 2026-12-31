@@ -1,0 +1,18 @@
+mod:npkrender_scene_api;
+
+// Everything that other repositories use of npkrender-scene. What isn't here may change at any time.
+pub use "../contracts/geometry.npk".{PointQ6, BoxQ6, PixelBox, Corners, SQUARE, all_corners, Edges, NO_EDGES, all_edges, Transform, AS_IT_IS, affine_then, affine_inverse, AffineResult, turned_around};
+pub use "../contracts/scene.npk".*;
+pub use "../contracts/renderer_types.npk".*;
+pub use "../scene/scene_builder.npk".*;
+pub use "../scene/gradient_shapes.npk".{Spot, linear_between, radial_between, sweep_around};
+pub use "../scene/outline_words.npk".{IN_64THS, UNITS, put_move, put_line, put_quad, put_cubic, put_close, round_box_outline};
+pub use "../scene/svg_scene.npk".{SvgPlayer, svg_player, draw_svg, draw_svg_px};
+pub use "../assets/assets.npk".{Assets, AssetLimits, DEFAULT_ASSET_LIMITS};
+pub use "../assets/pictures.npk".{Pictures, PictureInfo, picture_info, add_picture, read_picture, read_svg_pictures, change_picture, drop_picture, FileKind, PictureFile, picture_file};
+pub use "../assets/streams.npk".{Streams, StreamFormat, VideoMatrix, VideoColors, USUAL_VIDEO, open_stream, close_stream, show_nothing, show_pixels, show_video};
+pub use "../assets/shaders.npk".{Shaders, add_shader, drop_shader};
+pub use "./scene_renderer.npk".*;
+pub use "./frame_stats.npk".{FrameStats, FrameTimes, time_at};
+pub use "./picture_diff.npk".{PictureDiff, compare_pictures, heat_map};
+pub use "./text_line.npk".{shape_line};

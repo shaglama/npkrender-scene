@@ -1,0 +1,149 @@
+# Every gate of scripts/ci.sh on GitHub-hosted runners, in four parts.
+# Tools and the other libraries come from .github/ci/pins.env, and fonts and icons from tests/assets.lock; all are checked by sha256, and nothing here uses a secret. NIKOS is not available on hosted runners, so its proofs are left out there (NPKRENDER_SCENE_ALLOW_NO_NIKOS=1).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gates:
+    name: gates ${{ matrix.part }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["1/4", "2/4", "3/4", "4/4"]
+    defaults:
+      run:
+        working-directory: npkrender-scene
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: npkrender-scene
+          persist-credentials: false
+
+      - name: Read pins
+        id: pins
+        run: |
+          source .github/ci/pins.env
+          echo "npkc=$NITPICK_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "npkcompress=$NPKCOMPRESS_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "npkimg=$NPKIMG_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "npktext_bidi=$NPKTEXT_BIDI_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "npktext_shape=$NPKTEXT_SHAPE_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "npksvg=$NPKSVG_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "npkvulkan=$NPKVULKAN_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "npkshader=$NPKSHADER_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "npkrender_fb=$NPKRENDER_FB_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "npkrender_gpu=$NPKRENDER_GPU_COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Check out Nitpick beside it (its library and the driver SDK)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: alternative-intelligence-cp/nitpick
+          ref: ${{ steps.pins.outputs.npkc }}
+          path: nitpick
+          persist-credentials: false
+
+      - name: Check out npkcompress beside it
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: shaglama/npkcompress
+          ref: ${{ steps.pins.outputs.npkcompress }}
+          path: npkcompress
+          persist-credentials: false
+
+      - name: Check out npkimg beside it
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: shaglama/npkimg
+          ref: ${{ steps.pins.outputs.npkimg }}
+          path: npkimg
+          persist-credentials: false
+
+      - name: Check out npktext-bidi beside it
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: shaglama/npktext-bidi
+          ref: ${{ steps.pins.outputs.npktext_bidi }}
+          path: npktext-bidi
+          persist-credentials: false
+
+      - name: Check out npktext-shape beside it
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: shaglama/npktext-shape
+          ref: ${{ steps.pins.outputs.npktext_shape }}
+          path: npktext-shape
+          persist-credentials: false
+
+      - name: Check out npksvg beside it
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: shaglama/npksvg
+          ref: ${{ steps.pins.outputs.npksvg }}
+          path: npksvg
+          persist-credentials: false
+
+      - name: Check out npkvulkan beside it
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: shaglama/npkvulkan
+          ref: ${{ steps.pins.outputs.npkvulkan }}
+          path: npkvulkan
+          persist-credentials: false
+
+      - name: Check out npkshader beside it
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: shaglama/npkshader
+          ref: ${{ steps.pins.outputs.npkshader }}
+          path: npkshader
+          persist-credentials: false
+
+      - name: Check out npkrender-fb beside it
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: shaglama/npkrender-fb
+          ref: ${{ steps.pins.outputs.npkrender_fb }}
+          path: npkrender-fb
+          persist-credentials: false
+
+      - name: Check out npkrender-gpu beside it
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: shaglama/npkrender-gpu
+          ref: ${{ steps.pins.outputs.npkrender_gpu }}
+          path: npkrender-gpu
+          persist-credentials: false
+
+      - name: Tool cache (keyed by compiler commit and CI files)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/npkrender-scene-tools
+          key: npkrender-scene-tools-ubuntu-26.04-npkc-${{ steps.pins.outputs.npkc }}-${{ hashFiles('npkrender-scene/.github/ci/**') }}
+
+      - name: Font and icon cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/npkrender-scene/assets
+          key: npkrender-scene-assets-${{ hashFiles('npkrender-scene/tests/assets.lock') }}
+
+      - name: Set up pinned tools and assets
+        run: bash .github/ci/setup-tools.sh "$HOME/npkrender-scene-tools"
+
+      - name: Run gates
+        run: |
+          source "$HOME/npkrender-scene-tools/env.sh"
+          bash scripts/ci.sh --part ${{ matrix.part }}

@@ -1,0 +1,36 @@
+mod:keys;
+
+// Numbers that stand for contents: what has the same one is the same. They aren't secret, and nobody who may choose the contents gains anything from two that are the same but a wrong picture of his own.
+
+pub fixed uint64:KEY_START = 7809847782465536322u64;
+
+pub func:key_with = uint64(uint64:k, uint64:v) pure never fails {
+    uint64:m = (k ^ v) *% 6364136223846793005u64;
+    m = m ^ (m >> 32u64);
+    m = m *% 7664345821815920749u64;
+    pass m ^ (m >> 29u64);
+};
+pub func:key_and = uint64(uint64:k, int64:v) pure never fails { pass (raw key_with(k, v =>! uint64)); };
+pub func:key_two = uint64(uint64:k, int64:a, int64:b) pure never fails { pass (raw key_with(k, ((a =>! uint64) << 32u64) ^ ((b =>! uint64) & 4294967295u64))); };
+
+pub func:key_of_words = uint64(uint64:k, fixed int32[]:w) never fails {
+    uint64:h = raw key_and(k, w.len);
+    int64:i = 0i64;
+    while (i + 1i64 < w.len) decreases (w.len - i) { h = raw key_two(h, w[i] => int64, w[i + 1i64] => int64); i = i + 2i64; }
+    if (i < w.len) { h = raw key_and(h, w[i] => int64); }
+    pass h;
+};
+pub func:key_of_bytes = uint64(uint64:k, fixed uint8[]:b) never fails {
+    uint64:h = raw key_and(k, b.len);
+    int64:i = 0i64;
+    while (i + 8i64 <= b.len) decreases (b.len - i) {
+        uint64:v = 0u64;
+        int64:j = 8i64;
+        while (j > 0i64) decreases j { j = j - 1i64; v = (v << 8u64) | (b[i + j] => uint64); }
+        h = raw key_with(h, v);
+        i = i + 8i64;
+    }
+    uint64:v = 0u64;
+    while (i < b.len) decreases (b.len - i) { v = (v << 8u64) | (b[i] => uint64); i = i + 1i64; }
+    pass (raw key_with(h, v));
+};

@@ -1,0 +1,34 @@
+mod:lowering;
+
+// What both renderers' lists of commands are made with.
+use "../contracts/geometry.npk".*;
+use "../contracts/scene.npk".{SceneGradient, SlotNow};
+use "../scene/frame_view.npk".{SeenClip};
+
+func:times_px = int64(int64:factor_q32, int64:move_q16) pure never fails { pass ((((factor_q32 => int128) * (move_q16 => int128)) >> 16i128) =>! int64); };
+func:mul_q32 = int64(int64:a, int64:b) pure never fails { pass ((((a => int128) * (b => int128)) >> 32i128) =>! int64); };
+
+// A gradient as it is on the target: seen through a slot. `ok` is false when the slot leaves nothing of it.
+#[derive(Copy)]
+pub struct:SeenGradient = { bool:ok; SceneGradient:g; };
+pub func:seen_gradient = SeenGradient(SceneGradient:g, SlotNow:n) pure never fails {
+    AffineResult:back = raw affine_inverse(n.m);
+    if (!back.ok) { pass SeenGradient{ ok: false, g: g }; }
+    Transform:b = back.m;
+    SceneGradient:r = g;
+    r.xx = (raw mul_q32(g.xx, b.xx)) + (raw mul_q32(g.yx, b.xy));
+    r.yx = (raw mul_q32(g.xx, b.yx)) + (raw mul_q32(g.yx, b.yy));
+    r.xy = (raw mul_q32(g.xy, b.xx)) + (raw mul_q32(g.yy, b.xy));
+    r.yy = (raw mul_q32(g.xy, b.yx)) + (raw mul_q32(g.yy, b.yy));
+    r.dx = g.dx + (raw times_px(g.xx, b.dx)) + (raw times_px(g.yx, b.dy));
+    r.dy = g.dy + (raw times_px(g.xy, b.dx)) + (raw times_px(g.yy, b.dy));
+    pass SeenGradient{ ok: true, g: r };
+};
+
+pub func:same_corners = bool(SeenClip->:a, SeenClip->:b) never fails {
+    pass (a.round && b.round && (a.edge.x0 == b.edge.x0) && (a.edge.y0 == b.edge.y0) && (a.edge.x1 == b.edge.x1) && (a.edge.y1 == b.edge.y1) && (a.radii.top_left == b.radii.top_left)
+          && (a.radii.top_right == b.radii.top_right) && (a.radii.bottom_right == b.radii.bottom_right) && (a.radii.bottom_left == b.radii.bottom_left));
+};
+// A colour that isn't multiplied by alpha, times an opacity.
+pub func:thinner = uint32(uint32:c, int64:opacity) pure never fails { pass (c & 16777215u32) | (((((((c >> 24u32) => int64) * opacity) + 127i64) / 255i64) =>! uint32) << 24u32); };
+pub func:no_corners = bool(Corners:r) pure never fails { pass ((r.top_left | r.top_right | r.bottom_right | r.bottom_left) == 0i64); };

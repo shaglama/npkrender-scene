@@ -1,0 +1,73 @@
+mod:spot_table;
+
+// What lies where on the pages of the atlas, found by a key of 128 bits that is made of everything that decides about it. Entries whose pixels are gone are forgotten when there is no room for new ones.
+use "../contracts/geometry.npk".*;
+use "./atlas.npk".*;
+use "./keys.npk".*;
+
+#[derive(Copy)]
+pub struct:SpotKey = { uint64:a; uint64:b; };
+pub fixed SpotKey:EMPTY_KEY = SpotKey{ a: KEY_START, b: 3141592653589793239u64 };
+pub func:with_number = SpotKey(SpotKey:k, int64:v) pure never fails { pass SpotKey{ a: raw key_and(k.a, v), b: raw key_with(k.b, (v =>! uint64) ^ 6148914691236517205u64) }; };
+
+#[derive(Copy)]
+struct:SpotEntry = { SpotKey:key; bool:taken; AtlasSpot:spot; int64:left; int64:top; };
+#[derive(Copy)]
+pub struct:FoundSpot = { bool:known; bool:blank; AtlasSpot:spot; int64:left; int64:top; };      // `blank`: there is nothing to be seen of it
+
+pub struct:SpotTable = { List<SpotEntry>:list; int64:count; };
+pub fixed FoundSpot:NOT_FOUND = FoundSpot{ known: false, blank: false, spot: NO_SPOT, left: 0i64, top: 0i64 };
+
+pub func:spot_table = SpotTable(int64:size) never fails {
+    int64:n = 16i64;
+    while (n < size) decreases (size - n) { n = n * 2i64; }
+    SpotTable:t = SpotTable{ list: raw list_init::<SpotEntry>(n), count: 0i64 };
+    drop empty(@t, n);
+    pass t;
+};
+func:empty = NIL(SpotTable->:t, int64:size) never fails {
+    drop list_clear(@t.list);
+    while (t.list.count < size) decreases (size - t.list.count) { drop list_push(@t.list, SpotEntry{ key: EMPTY_KEY, taken: false, spot: NO_SPOT, left: 0i64, top: 0i64 }); }
+    t.count = 0i64;
+    pass NIL;
+};
+func:place_of = int64(SpotTable->:t, SpotKey:k) never fails {
+    int64:mask = t.list.count - 1i64;
+    int64:i = (k.a & (mask =>! uint64)) =>! int64;
+    while (t.list[i].taken) unbounded {
+        if ((t.list[i].key.a == k.a) && (t.list[i].key.b == k.b)) { pass i; }
+        i = (i + 1i64) & mask;
+    }
+    pass i;
+};
+
+pub func:find_spot = FoundSpot(SpotTable->:t, Atlas->:a, SpotKey:k) never fails {
+    int64:i = raw place_of(t, k);
+    if (!t.list[i].taken) { pass NOT_FOUND; }
+    SpotEntry:e = t.list[i];
+    if (e.spot.page < 0i64) { pass FoundSpot{ known: true, blank: true, spot: NO_SPOT, left: 0i64, top: 0i64 }; }
+    if (!(raw atlas_has(a, e.spot))) { pass NOT_FOUND; }
+    pass FoundSpot{ known: true, blank: false, spot: e.spot, left: e.left, top: e.top };
+};
+
+// `spot` may be NO_SPOT, for something that is known to be blank.
+pub func:keep_spot = NIL(SpotTable->:t, Atlas->:a, SpotKey:k, AtlasSpot:spot, int64:left, int64:top) never fails {
+    if (4i64 * t.count >= 3i64 * t.list.count) {
+        List<SpotEntry>:live = raw list_init::<SpotEntry>(t.count + 1i64);
+        int64:j = 0i64;
+        while (j < t.list.count) decreases (t.list.count - j) {
+            SpotEntry:e = t.list[j];
+            if (e.taken && (e.spot.page >= 0i64) && (e.spot.page < a.pages.count)) { if (a.pages[e.spot.page].turn == e.spot.turn) { drop list_push(@live, e); } }
+            j = j + 1i64;
+        }
+        int64:size = t.list.count;
+        if (2i64 * live.count > size) { size = size * 2i64; }
+        drop empty(t, size);
+        j = 0i64;
+        while (j < live.count) decreases (live.count - j) { t.list[raw place_of(t, live[j].key)] = live[j]; t.count = t.count + 1i64; j = j + 1i64; }
+    }
+    int64:i = raw place_of(t, k);
+    if (!t.list[i].taken) { t.count = t.count + 1i64; }
+    t.list[i] = SpotEntry{ key: k, taken: true, spot: spot, left: left, top: top };
+    pass NIL;
+};

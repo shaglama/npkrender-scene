@@ -1,0 +1,191 @@
+mod:gradient_shapes;
+
+// Gradients as fonts and drawings describe them, made into the forms that scenes have.
+use "../contracts/geometry.npk".*;
+use "../contracts/scene.npk".*;
+use "./scene_builder.npk".{add_gradient_px, plain_last};
+
+// A direction and a length, or a place: with 16 fractional bits, in any unit.
+#[derive(Copy)]
+pub struct:Spot = { int64:x; int64:y; };
+pub fixed Paint:NO_PAINT = Paint{ gradient: -1i64, color: 0u32 };
+
+func:root128 = int64(int128:v) pure never fails {
+    if (v <= 0i128) { pass 0i64; }
+    // From a number of the same size on, each step has twice as many right digits
+    int128:x = 1i128;
+    int128:t = v;
+    while (t > 3i128) decreases t { t = t >> 2i128; x = x << 1i128; }
+    x = x << 1i128;
+    int64:n = 70i64;
+    while (n > 0i64) decreases n {
+        n = n - 1i64;
+        int128:y = (x + (v / x)) >> 1i128;
+        if (y >= x) { break; }
+        x = y;
+    }
+    pass (is (x > 4611686018427387903i128) : 4611686018427387903i64 : (x =>! int64));
+};
+pub func:length_of = int64(int64:x, int64:y) pure never fails { pass (raw root128(((x => int128) * (x => int128)) + ((y => int128) * (y => int128)))); };
+// a b / c, to zero.
+func:part_of = int64(int64:a, int64:b, int64:c) pure never fails { pass is (c == 0i64) : 0i64 : ((((a => int128) * (b => int128)) / (c => int128)) =>! int64); };
+
+// From `a`, where its colours begin, to `b`. `m` brings the unit of both to pixels.
+pub func:linear_between = Paint(Scene->:s, PaintExtend:extend, fixed SceneStop[]:stops, Spot:a, Spot:b, Transform:m, bool:linear_light) never fails {
+    int64:x = b.x - a.x;
+    int64:y = b.y - a.y;
+    if ((x == 0i64) && (y == 0i64)) { pass (raw plain_last(stops)); }
+    pass (raw add_gradient_px(s, PaintKind.Linear, extend, stops, raw axes_then(x, y, -y, x, a.x, a.y, m), 0i64, 0i64, linear_light));
+};
+
+// Between two circles: its colours begin on the first, and end on the second one.
+pub func:radial_between = Paint(Scene->:s, PaintExtend:extend, List<SceneStop>->:stops, Spot:a, int64:ra, Spot:b, int64:rb, Transform:m, bool:linear_light) never fails {
+    Spot:from = a;
+    Spot:to = b;
+    int64:r0 = raw higher_of(ra, 0i64);
+    int64:r1 = raw higher_of(rb, 0i64);
+    if (r0 > r1) {
+        // The larger one is the unit: the same gradient, seen from its other end
+        from = b;
+        to = a;
+        r0 = raw higher_of(rb, 0i64);
+        r1 = raw higher_of(ra, 0i64);
+        drop turn_round(stops);
+    }
+    if (r1 == 0i64) { pass NO_PAINT; }
+    int64:x = from.x - to.x;
+    int64:y = from.y - to.y;
+    int64:n = raw length_of(x, y);
+    int64:ex = r1;
+    int64:ey = 0i64;
+    if (n > 0i64) { ex = raw part_of(x, r1, n); ey = raw part_of(y, r1, n); }
+    pass (raw add_gradient_px(s, PaintKind.Radial, extend, (<-stops)[0i64...(<-stops).count], raw axes_then(ex, ey, -ey, ex, to.x, to.y, m), raw part_of(n, 65536i64, r1), raw part_of(r0, 65536i64, r1), linear_light));
+};
+// The same colours from the other end.
+pub func:turn_round = NIL(List<SceneStop>->:l) never fails {
+    int64:n = (<-l).count;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { (<-l)[i].offset = 65536i64 - (<-l)[i].offset; i = i + 1i64; }
+    i = 0i64;
+    while (i < n / 2i64) decreases (n - i) {
+        SceneStop:t = (<-l)[i];
+        (<-l)[i] = (<-l)[n - 1i64 - i];
+        (<-l)[n - 1i64 - i] = t;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Stops may lie anywhere. Afterwards they lie between 0 and 1, and those of a gradient that goes on in another way than with its last colour from
+// one end to the other: what is repeated goes from the first stop to the last. How the line of the gradient has to be changed for that: t is
+// `from` + t' * `span`, both with 16 fractional bits. Not `ok` when there is nothing to be seen.
+#[derive(Copy)]
+pub struct:Stretch = { bool:ok; int64:from; int64:span; };
+pub func:stretch_stops = Stretch(List<SceneStop>->:l, PaintExtend:extend) never fails {
+    int64:n = (<-l).count;
+    if (n == 0i64) { pass Stretch{ ok: false, from: 0i64, span: 65536i64 }; }
+    int64:low = (<-l)[0i64].offset;
+    int64:high = (<-l)[n - 1i64].offset;
+    if (extend == PaintExtend.Pad) {
+        if ((low >= 0i64) && (high <= 65536i64)) { pass Stretch{ ok: true, from: 0i64, span: 65536i64 }; }
+        // All at one place: with some room around it
+        if (high <= low) { low = low - 32768i64; high = low + 65536i64; }
+    }
+    if (high <= low) { pass Stretch{ ok: false, from: low, span: 0i64 }; }
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { (<-l)[i].offset = raw part_of((<-l)[i].offset - low, 65536i64, high - low); i = i + 1i64; }
+    pass Stretch{ ok: true, from: low, span: high - low };
+};
+pub func:along = Spot(Spot:a, Spot:b, int64:t) pure never fails { pass Spot{ x: a.x + (raw part_of(b.x - a.x, t, 65536i64)), y: a.y + (raw part_of(b.y - a.y, t, 65536i64)) }; };
+
+// Around a point, from one angle to another, both in 65536ths of a turn, clockwise from the right. The colours of all other angles follow from `extend`.
+pub func:sweep_around = Paint(Scene->:s, PaintExtend:extend, List<SceneStop>->:stops, Spot:middle, int64:from, int64:to, Transform:m, bool:linear_light, List<SceneStop>->:out) never fails {
+    int64:n = (<-stops).count;
+    if (n == 0i64) { pass NO_PAINT; }
+    int64:span = to - from;
+    if (span == 0i64) {
+        // All angles before it have the first colour, and all behind the last. With another way to go on there is nothing to be seen
+        if (extend != PaintExtend.Pad) { pass NO_PAINT; }
+    }
+    drop list_clear(out);
+    // As a gradient of a whole turn: each part of it that has all stops once
+    int64:first = 0i64;
+    int64:last = 0i64;
+    if ((extend != PaintExtend.Pad) && (span != 0i64)) {
+        // The parts of the line that meet the turn from 0 to 1
+        int64:a = raw floor_part(0i64 - from, span);
+        int64:b = raw floor_part(65536i64 - from, span);
+        first = raw between(raw lower_of(a, b), -360i64, 360i64);
+        last = raw between(raw higher_of(a, b), -360i64, 360i64);
+    }
+    // A gradient that goes against the clock has its parts and stops the other way round
+    bool:against = (span < 0i64);
+    int64:k = is (against) : last : first;
+    int64:left = last - first + 1i64;
+    while (left > 0i64) decreases left {
+        left = left - 1i64;
+        bool:mirrored = ((extend == PaintExtend.Reflect) && ((k & 1i64) != 0i64));
+        int64:i = 0i64;
+        while (i < n) decreases (n - i) {
+            // In the order of their angles
+            bool:from_end = (against != mirrored);
+            SceneStop:t = (<-stops)[is (from_end) : n - 1i64 - i : i];
+            int64:o = is (mirrored) : 65536i64 - t.offset : t.offset;
+            drop list_push(out, SceneStop{ offset: from + (k * span) + (raw part_of(o, span, 65536i64)), color: t.color });
+            i = i + 1i64;
+        }
+        k = is (against) : k - 1i64 : k + 1i64;
+    }
+    drop cut_to_turn(out);
+    pass (raw add_gradient_px(s, PaintKind.Conic, PaintExtend.Pad, (<-out)[0i64...(<-out).count], raw axes_then(65536i64, 0i64, 0i64, 65536i64, middle.x, middle.y, m), 0i64, 0i64, linear_light));
+};
+func:floor_part = int64(int64:a, int64:b) pure never fails {
+    int64:q = a / b;
+    pass is (((a % b) != 0i64) && ((a < 0i64) != (b < 0i64))) : q - 1i64 : q;
+};
+// The colour between two stops at `at`.
+func:colour_between = uint32(SceneStop:a, SceneStop:b, int64:at) pure never fails {
+    int64:gap = b.offset - a.offset;
+    if (gap <= 0i64) { pass b.color; }
+    int64:t = raw between(at - a.offset, 0i64, gap);
+    uint32:out = 0u32;
+    int64:k = 0i64;
+    while (k < 4i64) decreases (4i64 - k) {
+        uint32:shift = (8i64 * k) =>! uint32;
+        int64:p = ((a.color >> shift) & 255u32) => int64;
+        int64:q = ((b.color >> shift) & 255u32) => int64;
+        out = out | ((((((p * (gap - t)) + (q * t)) + (gap / 2i64)) / gap) =>! uint32) << shift);
+        k = k + 1i64;
+    }
+    pass out;
+};
+// Leaves of a row of stops only what lies between 0 and 1, with one stop at each end.
+func:cut_to_turn = NIL(List<SceneStop>->:l) never fails {
+    int64:n = (<-l).count;
+    int64:i = 0i64;
+    int64:kept = 0i64;
+    SceneStop:start = SceneStop{ offset: 0i64, color: (<-l)[0i64].color };
+    SceneStop:finish = SceneStop{ offset: 65536i64, color: (<-l)[n - 1i64].color };
+    while (i + 1i64 < n) decreases (n - i) {
+        SceneStop:a = (<-l)[i];
+        SceneStop:b = (<-l)[i + 1i64];
+        if ((a.offset <= 0i64) && (b.offset > 0i64)) { start.color = raw colour_between(a, b, 0i64); }
+        if ((a.offset < 65536i64) && (b.offset >= 65536i64)) { finish.color = raw colour_between(a, b, 65536i64); }
+        i = i + 1i64;
+    }
+    if ((<-l)[n - 1i64].offset <= 0i64) { start.color = (<-l)[n - 1i64].color; }
+    if ((<-l)[0i64].offset >= 65536i64) { finish.color = (<-l)[0i64].color; }
+    i = 0i64;
+    while (i < n) decreases (n - i) {
+        if (((<-l)[i].offset > 0i64) && ((<-l)[i].offset < 65536i64)) { (<-l)[kept] = (<-l)[i]; kept = kept + 1i64; }
+        i = i + 1i64;
+    }
+    // One place farther back, for the first one
+    drop list_truncate(l, kept);
+    drop list_push(l, finish);
+    drop list_push(l, finish);
+    i = kept;
+    while (i > 0i64) decreases i { (<-l)[i] = (<-l)[i - 1i64]; i = i - 1i64; }
+    (<-l)[0i64] = start;
+    pass NIL;
+};

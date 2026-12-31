@@ -1,0 +1,158 @@
+mod:ink;
+
+// How much of each pixel an outline covers. npkrender-fb's rasterizer does it, for pages that both renderers draw from, so that the edges of an outline are the same on both.
+//
+// It adds up what each edge covers, which is exact as long as no two parts of the outline lie over each other: where a line ends on its beginning, or strokes of a letter cross, half a pixel and the same half again
+// would be a whole one. Such an outline is drawn eight times as wide and high, or four times when it is large, and made smaller: then only what is that small can be wrong.
+use "../contracts/geometry.npk".*;
+use "../contracts/scene.npk".{OUT_MOVE, OUT_LINE, OUT_QUAD, OUT_CUBIC, OUT_CLOSE};
+use "../scene/outline_words.npk".{points_after, outline_bounds};
+use "../../../npkrender-fb/src/contracts/primitives_fb.npk".{FbCmdList, RectPx, cmd_list, clear_cmds};
+use "../../../npkrender-fb/src/kernels/sparse_strips.npk".{StripBuilder, StripRange, strip_builder, flatten_path_to_strips_q6, strips_to_mask, PATH_MOVE, PATH_LINE, PATH_QUAD, PATH_CUBIC, PATH_CLOSE};
+
+pub struct:Ink = { StripBuilder:builder; FbCmdList:strips; List<int64>:path; StripRange:edges; buffer:thirds; int64:fine; buffer:rows; };       // `fine`: 1, or 4 or 8
+pub func:new_ink = Ink() never fails {
+    pass Ink{ builder: raw strip_builder(), strips: raw cmd_list(), path: raw list_init::<int64>(64i64),
+              edges: StripRange{ ok: true, from: 0i64, count: 0i64, bounds: RectPx{ x0: 0i64, y0: 0i64, x1: 0i64, y1: 0i64 }, overlaps: false }, thirds: buffer_new(0i64), fine: 1i64, rows: buffer_new(0i64) };
+};
+
+func:command_of = int64(int32:op) pure never fails {
+    pick (op) { (OUT_MOVE) { pass PATH_MOVE; }, (OUT_LINE) { pass PATH_LINE; }, (OUT_QUAD) { pass PATH_QUAD; }, (OUT_CUBIC) { pass PATH_CUBIC; }, (*) { pass PATH_CLOSE; } }
+};
+
+// An outline in the words of npkrender-fb, moved by a matrix to 64ths of a pixel. `wide` is how many columns there are for one pixel, and all of it is `fine` times as large. False for one that has other
+// commands.
+pub func:outline_in_pixels = bool(fixed int32[]:o, Transform:to, int64:wide, int64:fine, List<int64>->:out) never fails {
+    Transform:m = Transform{ xx: to.xx * fine, yx: to.yx * fine, xy: to.xy * fine, yy: to.yy * fine, dx: to.dx * fine, dy: to.dy * fine };
+    drop list_clear(out);
+    int64:i = 0i64;
+    while (i < o.len) decreases (o.len - i) {
+        int64:n = raw points_after(o[i]);
+        if ((n < 0i64) || (i + 1i64 + n > o.len)) { pass false; }
+        drop list_push(out, raw command_of(o[i]));
+        i = i + 1i64;
+        int64:k = 0i64;
+        while (k < n) decreases (n - k) {
+            PointQ6:p = raw affine_point(m, o[i + k] => int64, o[i + k + 1i64] => int64, 0i64);
+            drop list_push(out, p.x * wide);
+            drop list_push(out, p.y);
+            k = k + 2i64;
+        }
+        i = i + n;
+    }
+    pass true;
+};
+
+func:find_edges = NIL(Ink->:k, fixed int32[]:o, Transform:m, bool:even_odd, PixelBox:clip, int64:wide, int64:fine) never fails {
+    drop clear_cmds(@k.strips);
+    k.fine = fine;
+    k.edges.ok = false;
+    if (!(raw outline_in_pixels(o, m, wide, fine, @k.path))) { pass NIL; }
+    // The filter for stripes takes from two thirds of a pixel on each side
+    int64:beside = is (wide == 3i64) : 3i64 : 0i64;
+    RectPx:c = RectPx{ x0: fine * ((clip.x0 * wide) - beside), y0: fine * clip.y0, x1: fine * ((clip.x1 * wide) + beside), y1: fine * clip.y1 };
+    k.edges = raw flatten_path_to_strips_q6(@k.builder, k.path[0i64...k.path.count], even_odd, c, @k.strips);
+    pass NIL;
+};
+fixed int64:LARGEST_FINE = 4096i64;             // pixels in both directions, for an outline that is drawn larger
+fixed int64:LARGEST_FINER = 512i64;
+
+// Finds the edges of an outline inside of `clip`, and which pixels it touches. Then ink_cover or ink_stripes writes them.
+pub func:ink_outline = PixelBox(Ink->:k, fixed int32[]:o, Transform:m, bool:even_odd, PixelBox:clip, bool:stripes) never fails {
+    int64:wide = is (stripes) : 3i64 : 1i64;
+    drop find_edges(k, o, m, even_odd, clip, wide, 1i64);
+    RectPx:b = k.edges.bounds;
+    if ((!k.edges.ok) || (b.x0 >= b.x1) || (b.y0 >= b.y1)) { pass NOWHERE; }
+    PixelBox:r = PixelBox{ x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 };
+    if (stripes) { r.x0 = (raw floor_third(b.x0 - 2i64)); r.x1 = (raw floor_third(b.x1 + 2i64 + 2i64)); }
+    // Strips have whole groups of rows, and more than there is to be seen
+    PixelBox:own = raw outline_bounds(o, m);
+    if (stripes) { own.x0 = own.x0 - 1i64; own.x1 = own.x1 + 1i64; }
+    r = raw common_box(raw common_box(r, own), clip);
+    if (k.edges.overlaps && (r.x1 - r.x0 <= LARGEST_FINE) && (r.y1 - r.y0 <= LARGEST_FINE)) {
+        drop find_edges(k, o, m, even_odd, r, wide, is ((r.x1 - r.x0 <= LARGEST_FINER) && (r.y1 - r.y0 <= LARGEST_FINER)) : 8i64 : 4i64);
+        // Too many edges: as they were
+        if (!k.edges.ok) { drop find_edges(k, o, m, even_odd, clip, wide, 1i64); }
+    }
+    pass r;
+};
+// The coverage of the columns and rows from (x0, y0) to (x1, y1), `stride` bytes for each row.
+func:write_mask = bool(Ink->:k, RectPx:b, uint8[]:out, int64:stride) never fails {
+    if (k.fine == 1i64) { pass (raw strips_to_mask(@k.strips, k.edges.from, k.edges.count, b, out, stride)); }
+    int64:w = b.x1 - b.x0;
+    int64:h = b.y1 - b.y0;
+    if ((w < 1i64) || (h < 1i64) || (stride < w) || (out.len < ((h - 1i64) * stride) + w)) { pass false; }
+    int64:f = k.fine;
+    int64:row = f * w;
+    if (k.rows.len < 16i64 * row) { k.rows = buffer_new(32i64 * row); }
+    int64:together = 16i64 / f;                     // rows: the rasterizer has sixteen of its own at once
+    int64:shift = is (f == 8i64) : 6i64 : 4i64;
+    int64:half = 1i64 << (shift - 1i64);
+    int64:y = 0i64;
+    while (y < h) decreases (h - y) {
+        int64:some = raw lower_of(together, h - y);
+        if (!(raw strips_to_mask(@k.strips, k.edges.from, k.edges.count, RectPx{ x0: f * b.x0, y0: f * (b.y0 + y), x1: f * b.x1, y1: f * (b.y0 + y + some) }, k.rows[0i64...(16i64 * row)], row))) { pass false; }
+        int64:j = 0i64;
+        while (j < some) decreases (some - j) {
+            fixed uint8[]:from = k.rows[(f * (j * row))...(f * ((j + 1i64) * row))];
+            uint8[]:to = out[((y + j) * stride)...(((y + j) * stride) + w)];
+            int64:x = 0i64;
+            while (x < w) decreases (w - x) {
+                int64:sum = half;
+                int64:n = 0i64;
+                while (n < f) decreases (f - n) {
+                    fixed uint8[]:part = from[((n * row) + (f * x))...((n * row) + (f * x) + f)];
+                    int64:i = 0i64;
+                    while (i < part.len) decreases (part.len - i) { sum = sum + (part[i] => int64); i = i + 1i64; }
+                    n = n + 1i64;
+                }
+                to[x] = (sum >> shift) =>! uint8;
+                x = x + 1i64;
+            }
+            j = j + 1i64;
+        }
+        y = y + some;
+    }
+    pass true;
+};
+
+func:floor_third = int64(int64:v) pure never fails { pass ((v + 3000000i64) / 3i64) - 1000000i64; };
+
+// A byte for each pixel of `b`, rows of them `stride` apart.
+pub func:ink_cover = bool(Ink->:k, PixelBox:b, uint8[]:out, int64:stride) never fails {
+    pass (raw write_mask(k, RectPx{ x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 }, out, stride));
+};
+
+// The same into the first `n` bytes of a buffer that lies next to the ink.
+pub func:ink_cover_into = bool(Ink->:k, PixelBox:b, buffer->:out, int64:n, int64:stride) never fails { pass (raw ink_cover(k, b, (<-out)[0i64...n], stride)); };
+
+// Coverage for each stripe, from the left to the right red, green and blue, as 0x00RRGGBB in four bytes. Five thirds of a pixel are mixed for each, 8 : 77 : 86 : 77 : 8, so that nothing gets a colour of its own.
+pub func:ink_stripes = bool(Ink->:k, PixelBox:b, uint8[]:out, int64:stride) never fails {
+    int64:w = b.x1 - b.x0;
+    int64:h = b.y1 - b.y0;
+    int64:row = (3i64 * w) + 4i64;
+    if ((w < 1i64) || (h < 1i64) || (out.len < ((h - 1i64) * stride) + (4i64 * w))) { pass false; }
+    if (k.thirds.len < row * h) { k.thirds = buffer_new(row * h); }
+    if (!(raw write_thirds(k, RectPx{ x0: (3i64 * b.x0) - 2i64, y0: b.y0, x1: (3i64 * b.x1) + 2i64, y1: b.y1 }, @k.thirds, row * h, row))) { pass false; }
+    int64:y = 0i64;
+    while (y < h) decreases (h - y) {
+        fixed uint8[]:t = k.thirds[(y * row)...((y + 1i64) * row)];
+        uint8[]:to = out[(y * stride)...((y * stride) + (4i64 * w))];
+        int64:x = 0i64;
+        while (x < w) decreases (w - x) {
+            int64:i = 3i64 * x;
+            to[(4i64 * x) + 2i64] = raw filtered(t, i);
+            to[(4i64 * x) + 1i64] = raw filtered(t, i + 1i64);
+            to[4i64 * x] = raw filtered(t, i + 2i64);
+            to[(4i64 * x) + 3i64] = 0u8;
+            x = x + 1i64;
+        }
+        y = y + 1i64;
+    }
+    pass true;
+};
+func:write_thirds = bool(Ink->:k, RectPx:b, buffer->:out, int64:n, int64:row) never fails { pass (raw write_mask(k, b, (<-out)[0i64...n], row)); };
+func:filtered = uint8(fixed uint8[]:t, int64:i) never fails {
+    uint32:v = (8u32 * ((t[i] => uint32) + (t[i + 4i64] => uint32))) + (77u32 * ((t[i + 1i64] => uint32) + (t[i + 3i64] => uint32))) + (86u32 * (t[i + 2i64] => uint32));
+    pass (v >> 8u32) =>! uint8;
+};
