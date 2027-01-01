@@ -9,7 +9,7 @@ pub use "../scene/gradient_shapes.npk".{Spot, linear_between, radial_between, sw
 pub use "../scene/outline_words.npk".{IN_64THS, UNITS, put_move, put_line, put_quad, put_cubic, put_close, round_box_outline};
 pub use "../scene/svg_scene.npk".{SvgPlayer, svg_player, draw_svg, draw_svg_px};
 pub use "../assets/assets.npk".{Assets, AssetLimits, DEFAULT_ASSET_LIMITS};
-pub use "../assets/pictures.npk".{Pictures, PictureInfo, picture_info, add_picture, read_picture, read_svg_pictures, change_picture, drop_picture, FileKind, PictureFile, picture_file};
+pub use "../assets/pictures.npk".{Pictures, PictureInfo, picture_info, add_picture, read_picture, read_svg_pictures, change_picture, drop_picture, FileKind, PictureFile, picture_file, file_of_picture};
 pub use "../assets/streams.npk".{Streams, StreamFormat, VideoMatrix, VideoColors, USUAL_VIDEO, open_stream, close_stream, show_nothing, show_pixels, show_video};
 pub use "../assets/shaders.npk".{Shaders, add_shader, drop_shader};
 pub use "./scene_renderer.npk".*;

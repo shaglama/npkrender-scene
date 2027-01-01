@@ -409,6 +409,10 @@ async func:play = NIL(World->:w, int64:what, fixed uint8[]:b, At:a) {
             drop put64(@w.o, g.width);
             drop put64(@w.o, g.height);
         },
+        (65i64) {               // a picture that is held, as a file
+            PictureFile:q = raw file_of_picture(@w.r.assets.pictures, w.pictures[raw n64(b, a, 0i64)], is ((raw n64(b, a, 1i64)) == 0i64) : FileKind.Png : FileKind.Qoi);
+            drop put_text(@w.o, q.bytes[0i64...q.length]);
+        },
         (55i64) {               // how many files are open, how many pieces of memory there are, and the driver's process
             int64:n = 0i64;
             int64:i = 0i64;

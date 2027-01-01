@@ -188,6 +188,10 @@ class Script:
         """A picture from a file: its width and height"""
         return self.call(54, data=file, read=lambda b: struct.unpack("<2q", b))
 
+    def saved(self, picture: int, qoi: bool = False) -> int:
+        """A picture that the renderer holds, as a file again"""
+        return self.call(65, picture, qoi)
+
     def scene(self, sketch) -> None:
         self.data += sketch.calls
 

@@ -43,10 +43,14 @@ for w, h, p, png, qoi in jobs:
         k.picture(len(again), (0, 0, w, h), smooth=False)
         s2.scene(k)
         s2.draw(len(again))
-        again.append((want, (w, h), n, s2.pixels(w, h, len(again))))
+        again.append((want, (w, h), n, s2.pixels(w, h, len(again)), s2.saved(len(again)), s2.saved(len(again), qoi=True)))
 out = s2.play(program)
-for want, size, n, p in again:
+for want, size, n, p, png, qoi in again:
     assert out[n] == size and (out[p] == want).all()
+    # A picture that is held, as a file: from either kind the same PNG, which is the one that the surface gave
+    seen = np.asarray(Image.open(io.BytesIO(out[png])).convert("RGBA")).astype(np.uint32)
+    assert ((seen[..., 3] << 24 | seen[..., 0] << 16 | seen[..., 1] << 8 | seen[..., 2]) == want).all() and out[qoi][:4] == b"qoif"
+    assert (out[png], out[qoi]) in {(files[j[3]], files[j[4]]) for j in jobs}
 
 s, jobs = Script(), []
 for n in range(200):

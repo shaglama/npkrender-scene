@@ -320,15 +320,22 @@ pub enum:FileKind = { Png; Qoi; };
 // Rows of pixels as in add_picture, as a file. `length` is 0 when that can't be made of them.
 pub struct:PictureFile = { buffer:bytes; int64:length; };
 pub func:picture_file = PictureFile(Pictures->:p, FileKind:kind, int64:width, int64:height, fixed uint8[]:bytes, int64:stride) never fails {
-    PictureFile:none = PictureFile{ bytes: buffer_new(0i64), length: 0i64 };
     PictureId:id = raw add_picture(p, width, height, bytes, stride);
+    PictureFile:f = raw file_of_picture(p, id, kind);
+    drop drop_picture(p, id);
+    pass move(f);
+};
+// A picture that is here, as a file. `length` is 0 when it isn't.
+pub func:file_of_picture = PictureFile(Pictures->:p, PictureId:id, FileKind:kind) never fails {
+    PictureFile:none = PictureFile{ bytes: buffer_new(0i64), length: 0i64 };
     int64:i = raw slot_of(p, id.id);
     if (i == 0i64) { pass none; }
     ImageId:image = p.list[i].levels[0i64];
-    int64:n = is (kind == FileKind.Png) : raw encode_png_bound(width =>! int32, height =>! int32, PixelFormat.Bgra8Premul) : raw encode_qoi_bound(width =>! int32, height =>! int32, PixelFormat.Bgra8Premul);
+    int32:w = p.list[i].width =>! int32;
+    int32:h = p.list[i].height =>! int32;
+    int64:n = is (kind == FileKind.Png) : raw encode_png_bound(w, h, PixelFormat.Bgra8Premul) : raw encode_qoi_bound(w, h, PixelFormat.Bgra8Premul);
     buffer:out = buffer_new(raw higher_of(n, 1i64));
     EncodeResult:e = is (kind == FileKind.Png) : raw encode_png(@p.session, image, 6i32, out[0i64...out.len]) : raw encode_qoi(@p.session, image, out[0i64...out.len]);
-    drop drop_picture(p, id);
     if (e.status != ImgStatus.Ok) { pass none; }
     pass PictureFile{ bytes: move(out), length: e.bytes_written };
 };
