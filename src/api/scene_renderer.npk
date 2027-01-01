@@ -165,6 +165,8 @@ pub async func:open_surface = SurfaceId(SceneRenderer->:r, move SurfaceDesc:desc
     if (i > 4095i64) { pass NO_SURFACE; }
     if (i == r.surfaces.count) { drop list_push(@r.surfaces, raw no_surface(0i64 - i)); }
     if (!(raw fb_attach(@r.processor, i, @desc))) { pass NO_SURFACE; }
+    // A screen has the size that it has
+    if (desc.kind == SurfaceKind.Screen) { PointQ6:own = raw fb_size(@r.processor, i); desc.width = own.x; desc.height = own.y; }
     drop fb_quality(@r.processor, i, is (r.plain) : FbQuality.NoBlur : FbQuality.Full);
     int64:id = (0i64 - r.surfaces[i].id) + (1i64 << SURFACE_BITS);
     r.surfaces[i] = raw no_surface(id);
@@ -179,6 +181,11 @@ pub async func:close_surface = NIL(SceneRenderer->:r, SurfaceId:s) {
     if (e.is_error) { }
     r.surfaces[i] = raw no_surface(0i64 - s.id);
     pass NIL;
+};
+// How large it is, in pixels: for a screen what it has, and nothing for a surface that isn't there.
+pub func:surface_size = PointQ6(SceneRenderer->:r, SurfaceId:s) never fails {
+    int64:i = raw place_of(r, s);
+    pass PointQ6{ x: is (i == 0i64) : 0i64 : r.surfaces[i].desc.width, y: is (i == 0i64) : 0i64 : r.surfaces[i].desc.height };
 };
 // Another size, in pixels. The next picture is drawn as a whole.
 pub func:resize_surface = bool(SceneRenderer->:r, SurfaceId:s, int64:width, int64:height) never fails {

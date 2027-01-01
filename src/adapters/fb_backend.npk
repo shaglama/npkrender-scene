@@ -244,6 +244,8 @@ pub func:fb_quality = NIL(FbBackend->:b, int64:number, FbQuality:q) never fails 
 // --- Screens
 
 func:screen_of = int64(FbBackend->:b, int64:number) never fails { pass is ((number < 0i64) || (number >= b.surfaces.count)) : -1i64 : (is (b.surfaces[number].there) : b.surfaces[number].screen : -1i64); };
+// How large a surface is: a screen says it itself
+pub func:fb_size = PointQ6(FbBackend->:b, int64:number) never fails { pass PointQ6{ x: b.surfaces[number].width, y: b.surfaces[number].height }; };
 pub func:fb_screen_file = int64(FbBackend->:b, int64:number) never fails { int64:i = raw screen_of(b, number); if (i < 0i64) { pass -1i64; } pass (raw fb_drm_event_fd(@b.screens[i])); };
 pub func:fb_screen_events = NIL(FbBackend->:b, int64:number) never fails { int64:i = raw screen_of(b, number); if (i >= 0i64) { discard(raw fb_drm_dispatch_events(@b.screens[i])); } pass NIL; };
 pub func:fb_screen_pause = NIL(FbBackend->:b, int64:number, bool:away) never fails {

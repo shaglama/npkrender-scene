@@ -75,7 +75,7 @@ A scene is made anew whenever something is different, and the same scene can be 
 | Video | `open_stream`, `show_video`, `show_pixels`, `show_nothing`, `close_stream` |
 | Shaders | `add_shader`, `drop_shader`: what [npkshader](https://github.com/shaglama/npkshader) makes of a `@gui_fragment` |
 | The renderer | `scene_renderer`, `use_gpu`, `work_ahead`, `draw_scene`, `end_renderer` |
-| Surfaces | `open_surface`, `resize_surface`, `close_surface`; `surface_shown`, `surface_released`, `surface_image` for a window system; `screen_file`, `screen_events`, `pause_screen`, `resume_screen` for a screen without one |
+| Surfaces | `open_surface`, `resize_surface`, `surface_size`, `close_surface`; `surface_shown`, `surface_released`, `surface_image` for a window system; `screen_file`, `screen_events`, `pause_screen`, `resume_screen` for a screen without one |
 | Captures | `read_surface`, `surface_as_file`, `compare_pictures`, `heat_map` |
 
 What to know before relying on it:

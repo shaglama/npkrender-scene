@@ -222,7 +222,7 @@ npkrender-scene/
 | **`PORT-RGUI-08`** | `src/adapters/gpu_backend.npk`, `src/adapters/gpu_lowering.npk` | `GpuBackend`, `gpu_start`, `gpu_step`, `gpu_draw`, `sort_for_gpu`, `write_for_gpu` | `PORT-RGUI-10` |
 | **`PORT-RGUI-09`** | `src/adapters/fb_backend.npk`, `src/adapters/fb_lowering.npk` | `FbBackend`, `fb_attach`, `fb_draw`, `fb_hand_over`, `lower_to_fb` | `PORT-RGUI-10` |
 | **`PORT-RGUI-10`** | `src/api/scene_renderer.npk` | `draw_scene`, `work_ahead` | `npkgui` |
-| **`PORT-RGUI-11`** | `src/api/scene_renderer.npk`, `src/assets/streams.npk`, `src/assets/shaders.npk`, `src/api/text_line.npk` | `SceneRenderer`, `scene_renderer`, `use_gpu`, `open_surface`, `close_surface`, `resize_surface`, `set_host_slot`, `read_surface`, `surface_as_file`, `surface_shown`, `surface_released`, `surface_image`, `end_renderer`, `open_stream`, `show_video`, `show_pixels`, `add_shader`, `shape_line` | `npkgui`, `npkvideo`, `npktest-ui` (the plan's `GuiRenderer`) |
+| **`PORT-RGUI-11`** | `src/api/scene_renderer.npk`, `src/assets/streams.npk`, `src/assets/shaders.npk`, `src/api/text_line.npk` | `SceneRenderer`, `scene_renderer`, `use_gpu`, `open_surface`, `close_surface`, `resize_surface`, `surface_size`, `set_host_slot`, `read_surface`, `surface_as_file`, `surface_shown`, `surface_released`, `surface_image`, `end_renderer`, `open_stream`, `show_video`, `show_pixels`, `add_shader`, `shape_line` | `npkgui`, `npkvideo`, `npktest-ui` (the plan's `GuiRenderer`) |
 | **`PORT-RGUI-12`** | `src/api/picture_diff.npk`, `src/api/frame_stats.npk` | `PictureDiff`, `compare_pictures`, `heat_map`, `FrameStats`, `FrameTimes` | `npktest-ui` |
 
 Everything that a host needs is in `src/api/npkrender_scene_api.npk`.
