@@ -2,13 +2,14 @@ mod:fb_backend;
 
 // The renderer on the processor: npkrender-fb, for any number of surfaces, all of which draw from the same pages.
 use "../contracts/geometry.npk".*;
-use "../contracts/scene.npk".{Scene};
+use "../contracts/scene.npk".{Scene, SceneKind};
 use "../contracts/renderer_types.npk".*;
 use "../assets/atlas.npk".*;
 use "../assets/supplies.npk".{Supplies};
-use "../scene/frame_view.npk".{FrameView};
+use "../scene/frame_view.npk".*;
 use "../scene/scene_changes.npk".{Changes};
 use "./fb_lowering.npk".*;
+use "../../../npkrender-fb/src/damage/dirty_region.npk".{TILE, TILE_SHIFT, MOST_RECTS};
 use "../../../npkrender-fb/src/api/npkrender_fb_api.npk".{FbRenderer, FbPages, FbPageId, FbPageFormat, FbPageResult, FbFrame, FbLease, FbTarget, FbError, FbLimits, FbQuality, FrameOutcome, HeadlessTarget, SealedShmSwapPool, ShmSlotInfo, SlotLease,
     PixelFormat, PoolChange, DirtyRegion, DrmKmsTarget, DrmOptions, DrmFault, SysKms, RectPx, DEFAULT_FB_LIMITS, DEFAULT_DRM_OPTIONS, fb_renderer, fb_pages, fb_page_create, fb_page_write_rect, fb_page_destroy,
     fb_render_frame, fb_forget, fb_set_quality, fb_create_headless, fb_create_shm_pool, fb_pool_acquire, fb_pool_slot, fb_pool_mark_submitted, fb_pool_mark_released, fb_pool_resize, fb_pool_retire, fb_pool_close,
@@ -153,6 +154,29 @@ func:end_of = FrameEnd(FrameOutcome:o) pure never fails {
     }
 };
 func:rect_of = RectPx(PixelBox:b) pure never fails { pass RectPx{ x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 }; };
+
+// Says in `v` which boxes of the target are the only ones that fb_draw will touch, if that is so: they have whole tiles of npkrender-fb. What is behind a layer can be blurred, and then more is drawn than what has changed; and with as many
+// boxes as it has room for npkrender-fb makes its own out of them
+pub func:fb_parts = NIL(FbBackend->:b, int64:number, Scene->:s, FrameView->:v, Changes->:g) never fails {
+    v.in_part = false;
+    FbSurface->:f = @b.surfaces[number];
+    if (!f.there || g.everything || g.scrolled || f.r.blank || !f.r.limits.retain_shadow || (f.r.stale.count > 0i64)) { pass NIL; }
+    int64:i = 0i64;
+    while (i < s.cmds.count) decreases (s.cmds.count - i) { if ((s.cmds[i].kind == SceneKind.Layer) && (s.cmds[i].sigma > 0i64)) { pass NIL; } i = i + 1i64; }
+    DirtyRegion:d = raw dirty_region(f.width, f.height);
+    i = 0i64;
+    while (i < g.boxes.count) decreases (g.boxes.count - i) { drop add_damage(@d, raw rect_of(g.boxes[i])); i = i + 1i64; }
+    if (d.count >= MOST_RECTS) { pass NIL; }
+    drop list_clear(@v.parts);
+    i = 0i64;
+    while (i < d.count) decreases (d.count - i) {
+        RectPx:r = d.rects[i];
+        drop list_push(@v.parts, PixelBox{ x0: (r.x0 >> TILE_SHIFT) << TILE_SHIFT, y0: (r.y0 >> TILE_SHIFT) << TILE_SHIFT, x1: ((r.x1 + TILE - 1i64) >> TILE_SHIFT) << TILE_SHIFT, y1: ((r.y1 + TILE - 1i64) >> TILE_SHIFT) << TILE_SHIFT });
+        i = i + 1i64;
+    }
+    v.in_part = true;
+    pass NIL;
+};
 
 // Draws a frame. What it says is Refused when npkrender-fb takes the commands for wrong, which is a mistake of this library.
 pub func:fb_draw = FrameResult(FbBackend->:b, int64:number, Scene->:s, FrameView->:v, Supplies->:u, Changes->:g, Atlas->:a, List<PixelBox>->:damage) never fails {

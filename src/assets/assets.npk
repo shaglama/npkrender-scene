@@ -216,7 +216,7 @@ pub func:supply_frame = NIL(Assets->:a, Scene->:s, FrameView->:v, bool:upright, 
         SceneCmd->:c = @s.cmds[i];
         PixelBox:seen = v.cmds[i].box;
         i = i + 1i64;
-        if (raw is_nowhere(seen)) { continue; }
+        if (raw is_left_out(v, i - 1i64)) { continue; }
         SlotNow:n = v.slots[c.slot];
         pick (c.kind) {
             (SceneKind.Glyphs) { drop supply_glyphs(a, s, c, n, raw moved_seen(seen, n), upright, u); },

@@ -167,7 +167,7 @@ pub func:lower_to_fb = NIL(FbLowering->:w, Scene->:s, FrameView->:v, Supplies->:
             }
             continue;
         }
-        if (raw is_nowhere(v.cmds[here].box)) {
+        if (raw is_left_out(v, here)) {
             // A layer that nothing is seen of goes with all that is in it. A mask without anything leaves nothing
             if (c.kind == SceneKind.Layer) { i = v.mates[here] + 1i64; }
             if (c.kind != SceneKind.Mask) { continue; }

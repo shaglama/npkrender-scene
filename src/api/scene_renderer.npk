@@ -295,6 +295,7 @@ func:draw_by_processor = FrameResult(SceneRenderer->:r, int64:i, Scene->:scene) 
     drop find_changes(@r.surfaces[i].past, scene, @r.view, true, @r.changes);
     if (raw is_unchanged(@r.changes)) { pass (raw refused(FrameEnd.Unchanged)); }
     int64:began = mono_now();
+    drop fb_parts(@r.processor, i, scene, @r.view, @r.changes);
     drop supply_frame(@r.assets, scene, @r.view, true, @r.supplies);
     int64:supplied = mono_now();
     FrameResult:q = raw fb_draw(@r.processor, i, scene, @r.view, @r.supplies, @r.changes, @r.assets.atlas, @r.damage);

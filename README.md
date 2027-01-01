@@ -16,7 +16,7 @@ the two renderers of the [npkgui](https://github.com/shaglama/npkgui) stack, [np
   it grows or turns.
 - **Icons and drawings** of [npksvg](https://github.com/shaglama/npksvg), in the colours of any theme, 43 to 54 decibels from what they are, where resvg is at 35.
 - **Only what has changed is drawn**, byte for byte as if everything were: a caret costs its own tile, a list that is scrolled only what comes into view.
-- **500 things become 8 draws.** An editor's window with 4,600 glyphs takes 0.9 ms of the program's time for the GPU, or 0.9 ms in all on the processor while somebody types.
+- **500 things become 8 draws.** An editor's window with 4,600 glyphs takes 0.9 ms of the program's time for the GPU, or 0.5 ms in all on the processor while somebody types: what lies beside the changed tiles isn't even looked up.
 - **No number is too absurd.** Coordinates, matrices and times of any size draw something or nothing, but never trap and never stall.
 
 ## Use

@@ -20,9 +20,24 @@ pub struct:FrameView = {
     List<int64>:mates;          // of a layer or mask, the number of its Pop
     List<int64>:open;           // while it is made
     List<int64>:turns;          // see look_at
+    bool:in_part; List<PixelBox>:parts;         // only these boxes of the target are drawn: what doesn't touch them is left out
 };
 pub func:frame_view = FrameView() never fails {
-    pass FrameView{ slots: raw list_init::<SlotNow>(4i64), clips: raw list_init::<SeenClip>(8i64), cmds: raw list_init::<Seen>(16i64), mates: raw list_init::<int64>(16i64), open: raw list_init::<int64>(4i64), turns: raw list_init::<int64>(16i64) };
+    pass FrameView{ slots: raw list_init::<SlotNow>(4i64), clips: raw list_init::<SeenClip>(8i64), cmds: raw list_init::<Seen>(16i64), mates: raw list_init::<int64>(16i64), open: raw list_init::<int64>(4i64), turns: raw list_init::<int64>(16i64), in_part: false, parts: raw list_init::<PixelBox>(4i64) };
+};
+
+// Whether nothing of a command is drawn, whatever it is: it can't be seen, or not in this frame
+pub func:is_left_out = bool(FrameView->:v, int64:cmd) never fails {
+    PixelBox:b = v.cmds[cmd].box;
+    if ((b.x0 >= b.x1) || (b.y0 >= b.y1)) { pass true; }
+    if (!v.in_part) { pass false; }
+    int64:i = 0i64;
+    while (i < v.parts.count) decreases (v.parts.count - i) {
+        PixelBox:p = v.parts[i];
+        if ((b.x0 < p.x1) && (p.x0 < b.x1) && (b.y0 < p.y1) && (p.y0 < b.y1)) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
 };
 
 // --- Slots
@@ -163,6 +178,7 @@ pub func:look_at = NIL(Scene->:s, fixed SlotNow[]:hosts, int64:now_ns, FrameView
     drop list_clear(@v.cmds);
     drop list_clear(@v.mates);
     drop list_clear(@v.open);
+    v.in_part = false;
     int64:i = 0i64;
     while (i < s.cmds.count) decreases (s.cmds.count - i) {
         SceneCmd->:c = @s.cmds[i];

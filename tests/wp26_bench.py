@@ -20,7 +20,7 @@ program = suite.Program(suite.ROOT / "tests/bench.npk")
 FRAMES = 60
 WHAT = "build", "look", "supply", "lower", "draw", "all"
 # Whole frames of the processor, and what the program does for those of the GPU
-LIMITS = {("blink", "Processor"): 0.8, ("type", "Processor"): 1.2, ("slide", "Processor"): 5, ("everything", "Processor"): 12, ("type", "Gpu"): 0.6, ("slide", "Gpu"): 0.5, ("everything", "Gpu"): 0.7}
+LIMITS = {("blink", "Processor"): 0.3, ("type", "Processor"): 0.7, ("slide", "Processor"): 5, ("everything", "Processor"): 12, ("type", "Gpu"): 0.6, ("slide", "Gpu"): 0.5, ("everything", "Gpu"): 0.7}
 MOST_BATCHES = 8
 
 
