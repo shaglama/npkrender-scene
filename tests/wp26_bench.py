@@ -57,7 +57,9 @@ for attempt in range(4):                # another program may have had the machi
         limit = LIMITS.get((name, by))
         if limit and cost > limit * max(copy, USUAL):
             slow.append(f"{name} on the {by} takes {cost / max(copy, USUAL):.2f} copies of a frame, and not {limit}")
-        assert by == "Processor" or 0 < batches <= MOST_BATCHES, (name, batches)
+        if by != "Processor" and batches == 0:
+            slow.append(f"{name}: the processor had to draw the last frame, for the GPU wasn't ready in time")
+        assert batches <= MOST_BATCHES, (name, batches)
         assert commands > 400 and glyphs > 4000 and unchanged < FRAMES
     if not slow:
         break
