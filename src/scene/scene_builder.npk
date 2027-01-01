@@ -11,7 +11,7 @@ use "./outline_words.npk".*;
 
 pub func:new_scene = Scene() never fails {
     Scene:s = Scene{ width: 0i64, height: 0i64, scale_120: 120i64, paper: 0u32, version: 0i64, cmds: raw list_init::<SceneCmd>(16i64), clips: raw list_init::<SceneClip>(8i64), slots: raw list_init::<SceneSlot>(4i64),
-                gradients: raw list_init::<SceneGradient>(2i64), stops: raw list_init::<SceneStop>(4i64), glyphs: raw list_init::<SceneGlyph>(64i64), outlines: raw list_init::<int32>(16i64),
+                gradients: raw list_init::<SceneGradient>(2i64), stops: raw list_init::<SceneStop>(4i64), glyphs: raw list_init::<SceneGlyph>(64i64), drawings: raw list_init::<HeldDrawing>(1i64), drawing: 0i64, outlines: raw list_init::<int32>(16i64),
                 params: raw list_init::<uint8>(4i64), fault: SceneFault.None, open: raw list_init::<OpenThing>(4i64), stepped: raw list_init::<SceneCmd>(0i64), layers: 0i64, clip: 0i64, slot: 0i64, node: 0i64, origin: PointQ6{ x: 0i64, y: 0i64 } };
     drop begin_scene(@s, 0i64, 0i64, 120i64, 0u32);
     pass move(s);
@@ -34,6 +34,7 @@ pub func:begin_scene = NIL(Scene->:s, int64:width, int64:height, int64:scale_120
     s.scale_120 = raw between(scale_120, LEAST_SCALE, MOST_SCALE);
     s.paper = raw premultiplied(paper);
     s.version = (s.version + 1i64) & 4611686018427387903i64;
+    if ((s.version & 255i64) == 0i64) { drop forget_drawings(s); }
     s.fault = SceneFault.None;
     s.layers = 0i64;
     s.clip = 0i64;
@@ -150,7 +151,7 @@ pub func:slot_only_moves = bool(Scene->:s, int64:slot) never fails {
 // --- Clips
 
 // Whether nothing that is drawn now can be seen, wherever the slots are.
-func:is_hidden = bool(Scene->:s) never fails { pass ((s.fault != SceneFault.None) || (raw is_nowhere(s.clips[s.clip].box))); };
+pub func:is_hidden = bool(Scene->:s) never fails { pass ((s.fault != SceneFault.None) || (raw is_nowhere(s.clips[s.clip].box))); };
 
 // The clip around that has corners, or edges between pixels, or 0.
 func:round_around = int64(Scene->:s, int64:clip) never fails {
@@ -428,7 +429,7 @@ func:put_cmd = NIL(Scene->:s, SceneCmd:c) never fails {
     pass NIL;
 };
 // Whether it is worth a command: somebody may see it.
-func:shows = bool(Scene->:s, PixelBox:b) never fails {
+pub func:shows = bool(Scene->:s, PixelBox:b) never fails {
     if ((raw is_nowhere(b)) || (raw is_hidden(s))) { pass false; }
     SceneClip->:c = @s.clips[s.clip];
     pass ((c.slot != s.slot) || (raw boxes_meet(c.box, b)));
@@ -573,6 +574,69 @@ pub func:draw_shape_px = NIL(Scene->:s, fixed int32[]:outline, Transform:m, bool
     c.from = raw keep_outline(s, outline);
     c.count = s.outlines.count - c.from;
     if (c.count != outline.len) { pass NIL; }
+    drop put_cmd(s, c);
+    pass NIL;
+};
+
+
+// --- Outlines that stay
+fixed int64:KEPT_FOR = 240i64;                  // versions of the scene
+func:empty_drawing = HeldDrawing(uint64:key, int64:used) never fails { pass HeldDrawing{ key: key, used: used, places: raw list_init::<int32>(1i64), shapes: raw list_init::<HeldShape>(1i64), words: raw list_init::<int32>(1i64) }; };
+func:is_old = bool(Scene->:s, int64:i) never fails { pass (s.version - s.drawings[i].used > KEPT_FOR) || (s.version < s.drawings[i].used); };
+func:forget_drawings = NIL(Scene->:s) never fails {
+    int64:i = 0i64;
+    while (i < s.drawings.count) decreases (s.drawings.count - i) { if ((raw is_old(s, i)) && (s.drawings[i].key != 0u64)) { s.drawings[i] = raw empty_drawing(0u64, s.drawings[i].used); } i = i + 1i64; }
+    pass NIL;
+};
+// The place of a drawing with this key. One that hasn't been shown for a while makes room for it
+pub func:home_of = int64(Scene->:s, uint64:key) never fails {
+    int64:n = s.drawings.count;
+    int64:spare = -1i64;
+    int64:k = 0i64;
+    // Most windows show the same ones in the same order again
+    while (k < n) decreases (n - k) {
+        int64:i = s.drawing + k;
+        if (i >= n) { i = i - n; }
+        if (s.drawings[i].key == key) { s.drawings[i].used = s.version; s.drawing = i; pass i; }
+        if (raw is_old(s, i)) { spare = i; }
+        k = k + 1i64;
+    }
+    if (spare < 0i64) { spare = n; drop list_push(@s.drawings, raw empty_drawing(key, s.version)); } else { s.drawings[spare] = raw empty_drawing(key, s.version); }
+    s.drawing = spare;
+    pass spare;
+};
+// Where the shape with this number is among those that are kept of a drawing, or -1
+pub func:kept_shape = int64(Scene->:s, int64:home, int64:number) never fails { HeldDrawing->:d = @s.drawings[home]; if ((number < 0i64) || (number >= d.places.count)) { pass -1i64; } pass ((d.places[number] => int64) - 1i64); };
+// Its words are those of the drawing from `from` on, where the caller has put them. Says its place; -1 when there are too many already, and then they are gone again
+pub func:keep_shape = int64(Scene->:s, int64:home, int64:number, int64:from, PixelBox:points) never fails {
+    HeldDrawing->:d = @s.drawings[home];
+    if ((number < 0i64) || (number > MOST_WORDS) || (d.words.count > MOST_WORDS) || (from >= d.words.count)) { if ((from >= 0i64) && (from < d.words.count)) { drop list_truncate(@d.words, from); } pass -1i64; }
+    while (d.places.count <= number) decreases (number + 1i64 - d.places.count) { drop list_push(@d.places, 0i32); }
+    drop list_push(@d.shapes, HeldShape{ from: from, count: d.words.count - from, points: points, key: raw key_of_words(KEY_START, d.words[from...d.words.count]) });
+    d.places[number] = d.shapes.count =>! int32;
+    pass d.shapes.count - 1i64;
+};
+// The pixels that one of them can touch after a matrix that turns nothing, and whether any of these is seen
+pub func:kept_bounds = PixelBox(Scene->:s, int64:home, int64:place, Transform:m) never fails {
+    PixelBox:b = s.drawings[home].shapes[place].points;
+    Transform:t = raw good_affine(m);
+    PointQ6:p = raw affine_point(t, b.x0, b.y0, 0i64);
+    PointQ6:q = raw affine_point(t, b.x1, b.y1, 0i64);
+    pass (raw pixels_around(BoxQ6{ x0: raw lower_of(p.x, q.x), y0: raw lower_of(p.y, q.y), x1: raw higher_of(p.x, q.x), y1: raw higher_of(p.y, q.y) }));
+};
+// As draw_shape_px
+pub func:draw_kept_shape_px = NIL(Scene->:s, int64:home, int64:place, PixelBox:bounds, Transform:m, bool:even_odd, Paint:p) never fails {
+    HeldShape:k = s.drawings[home].shapes[place];
+    SceneCmd:c = EMPTY_CMD;
+    c.kind = SceneKind.Shape;
+    if ((k.count < 1i64) || !(raw paint_into(s, p, @c))) { pass NIL; }
+    c.matrix = raw good_affine(m);
+    c.bounds = bounds;
+    c.even_odd = even_odd;
+    c.outline = k.key;
+    c.home = home;
+    c.from = k.from;
+    c.count = k.count;
     drop put_cmd(s, c);
     pass NIL;
 };

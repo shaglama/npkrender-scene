@@ -60,7 +60,7 @@ pub func:draw_small = bool(SmallCanvas->:k, Scene->:s) never fails {
         drop list_push(@k.supplies.first, k.supplies.blits.count);
         SceneCmd->:c = @s.cmds[i];
         if ((c.kind == SceneKind.Shape) && (!(raw is_nowhere(k.view.cmds[i].box)))) {
-            drop supply_outline(@k.shapes, @k.atlas, s.outlines[c.from...(c.from + c.count)], c.outline, c.even_odd, c.matrix, k.view.slots[c.slot], k.view.cmds[i].box, @k.supplies);
+            if (c.home < 0i64) { drop supply_outline(@k.shapes, @k.atlas, s.outlines[c.from...(c.from + c.count)], c.outline, c.even_odd, c.matrix, k.view.slots[c.slot], k.view.cmds[i].box, @k.supplies); } else { drop supply_outline(@k.shapes, @k.atlas, s.drawings[c.home].words[c.from...(c.from + c.count)], c.outline, c.even_odd, c.matrix, k.view.slots[c.slot], k.view.cmds[i].box, @k.supplies); }
         }
         i = i + 1i64;
     }

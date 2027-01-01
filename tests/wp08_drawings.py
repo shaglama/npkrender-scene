@@ -4,6 +4,7 @@
 - 250 icons of four sets, at 16 to 256 pixels, and the diagrams of npksvg's corpus, next to what resvg makes of them eight times as large: at least 42 decibels from it, or, where shapes that meet are only a pixel or
   two wide and every renderer that blends one after the other shows it, no farther than resvg itself when it draws them as large as they are. But for those that npksvg draws otherwise on purpose.
 - An icon takes the colour that it is given, without being compiled again; at the same size in the same colour nothing is made anew for it.
+- Scenes in a row, for which the outlines of drawings are kept, are the same pixels as each of them alone.
 """
 
 import io
@@ -120,4 +121,50 @@ for color, _, p in jobs:
     alpha = color >> 24
     want = [round((c * alpha + 255 * (255 - alpha)) / 255) for c in (color >> 16 & 255, color >> 8 & 255, color & 255)]
     assert all(abs((int(a[p][10, 20]) >> k & 255) - v) <= 1 for k, v in zip((16, 8, 0), want)) and a[p][20, 20] == 0xFF00AA00, hex(a[p][10, 20])
-print("WP-08 PASS: drawings are what resvg makes of them, on both renderers, and take the colour that they are given")
+
+# --- Scene after scene. The outlines of a drawing stay in the scene, until it hasn't been shown for 240 of them
+def one_scene(rng: np.random.Generator, drawings: int) -> Sketch:
+    k = Sketch(300, 200, 120, 0xFFFFFFFF)
+    for n in rng.permutation(drawings)[:rng.integers(1, drawings + 1)]:
+        size = float(rng.choice([16, 24, 40.5, 90, 220]))
+        x, y = rng.uniform(-size, 300), rng.uniform(-size, 200)             # many are outside at first, in part or wholly
+        k.drawing(int(n), (x, y, x + size, y + size * rng.choice([1, 0.8])), int(rng.choice([0xFF000000, 0xFFCC3300, 0x8000AAFF])))
+    return k
+
+
+def one_after_another(job: tuple) -> int:
+    seed, gpu = job
+    rng = np.random.default_rng(seed)
+    texts = [icons[int(i)].read_text() for i in rng.integers(0, len(icons), 9)] + [without_text(diagrams[int(i)].read_text()) for i in rng.integers(0, len(diagrams), 3)]
+    scenes = [one_scene(rng, len(texts)) for _ in range(12)]
+    empty = Sketch(300, 200, 120, 0xFFFFFFFF)
+
+    def begun() -> Script:
+        s = Script()
+        if gpu:
+            s.gpu(DRIVER, ENVIRONMENT)
+        for t in texts:
+            s.drawing(t.encode())
+        s.surface(300, 200)
+        return s
+
+    many, jobs, alone = begun(), [], []
+    for i, k in enumerate(scenes):
+        if i in (5, 9):                     # all are forgotten, or some
+            for _ in range(600 if i == 5 else 230):
+                many.scene(empty)
+        many.scene(k)
+        jobs.append((many.draw(), many.pixels(300, 200)))
+        s = begun()
+        s.scene(k)
+        alone.append((s, s.draw(), s.pixels(300, 200)))
+    a = many.play(program)
+    for i, ((d, p), (s, e, q)) in enumerate(zip(jobs, alone)):
+        b = s.play(program)
+        assert a[d].became == b[e].became == "Shown" and a[d].cmds == b[e].cmds and (a[p] != b[q]).sum() == 0, (seed, gpu, i, a[d], b[e], int((a[p] != b[q]).sum()))
+    return len(scenes)
+
+
+n = sum(suite.spread(one_after_another, [(i, i % 4 == 0) for i in range(suite.count(16))], 4))
+print(f"{n} scenes in a row are the same pixels as each by itself")
+print("WP-08 PASS: drawings are what resvg makes of them, on both renderers, and take the colour that they are given; whatever was shown before changes none of them")

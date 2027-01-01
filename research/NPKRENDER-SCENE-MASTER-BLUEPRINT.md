@@ -95,7 +95,7 @@ Coverage (a byte for each pixel), coverage for stripes, and colours are on pages
 - **Bold and slanted** may be made up: outlines grow by 1/24 of the size, or lean by 0.2126, as FreeType does it.
 - **Text that turns or grows**, or is larger than 512 pixels, is drawn from its outlines: on the processor for each moment and only where it is seen, and on the GPU from its curves (`slug_packer.npk`, in the layout of `npkrender-gpu`'s `PORT-GPU-03`), without anything being made anew.
 - **Colour glyphs** (`color_glyph.npk`): COLR 0 and 1 with every gradient, transform and way to mix, paint in circles ended; SVG documents through `npksvg`; pictures of `CBDT` and `sbix` through `npkimg`. They are small scenes that the processor draws once. A glyph that has only the colour of the text is kept as coverage, for all colours.
-- **Drawings** of `npksvg` are replayed into the scene (`svg_scene.npk`) for any size and theme.
+- **Drawings** of `npksvg` are replayed into the scene (`svg_scene.npk`) for any size and theme. The scene keeps the outlines of each drawing, with the box around them and their key, from one frame to the next, and forgets them when the drawing hasn't been there for 240 frames: a large diagram costs as many steps as it has shapes, and not as many as it has points.
 
 ### 3.8 Pictures (`PORT-RGUI-05`)
 

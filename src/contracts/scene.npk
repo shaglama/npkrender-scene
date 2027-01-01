@@ -128,6 +128,7 @@ pub struct:SceneCmd = {
     int64:sigma;                // of a shadow, or of the blur of what is behind a layer
     bool:inset;
     int64:from; int64:count;
+    int64:home;                 // of an outline: the kept drawing whose words these are, or -1 for those of the scene
     Transform:matrix;              // from the units of an outline to pixels
     bool:even_odd;
     uint64:outline;             // a key of its words
@@ -148,7 +149,7 @@ pub struct:SceneCmd = {
 
 pub fixed SceneCmd:EMPTY_CMD = SceneCmd{
     kind: SceneKind.Pop, node: 0i64, slot: 0i64, clip: 0i64, bounds: NOWHERE, box: BoxQ6{ x0: 0i64, y0: 0i64, x1: 0i64, y1: 0i64 }, radii: SQUARE, border: NO_EDGES, color: 0u32, border_color: 0u32,
-    gradient: -1i64, dx: 0i64, dy: 0i64, spread: 0i64, sigma: 0i64, inset: false, from: 0i64, count: 0i64, matrix: AS_IT_IS, even_odd: false, outline: 0u64, font: 0i64, size: 0i64, stripes: false, bold: false,
+    gradient: -1i64, dx: 0i64, dy: 0i64, spread: 0i64, sigma: 0i64, inset: false, from: 0i64, count: 0i64, home: -1i64, matrix: AS_IT_IS, even_odd: false, outline: 0u64, font: 0i64, size: 0i64, stripes: false, bold: false,
     slanted: false, thing: 0i64, source_x0: 0i64, source_y0: 0i64, source_x1: 0i64, source_y1: 0i64, smooth: false, tinted: false, opacity: 255i64, blend: Blend.Over, luminance: false, time_us: 0i64,
     fallback: 0i64, key: 0u64 };
 
@@ -184,6 +185,11 @@ pub struct:OpenThing = {
     bool:inside;                // clips with outlines that are around a layer or mask are inside of it: see step_out
 };
 
+// The outlines of a drawing that is shown frame after frame. They stay here when the scene is made anew, so that there are no more steps for a large drawing than for a small one: each of its shapes is looked up by its number in the drawing.
+#[derive(Copy)]
+pub struct:HeldShape = { int64:from; int64:count; PixelBox:points; uint64:key; };                          // the box that all its points are in, in its own units; the key of its words
+pub struct:HeldDrawing = { uint64:key; int64:used; List<int32>:places; List<HeldShape>:shapes; List<int32>:words; };    // the version of the scene that has shown it last; for each number, one more than the place in `shapes`, or 0
+
 pub struct:Scene = {
     int64:width; int64:height;          // pixels
     int64:scale_120;
@@ -196,6 +202,7 @@ pub struct:Scene = {
     List<SceneStop>:stops;
     List<SceneGlyph>:glyphs;
     List<int32>:outlines;
+    List<HeldDrawing>:drawings; int64:drawing;      // and which one of them was asked for last
     List<uint8>:params;                 // of shaders
     // While it is made
     SceneFault:fault;

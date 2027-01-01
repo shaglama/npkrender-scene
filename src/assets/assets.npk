@@ -220,7 +220,7 @@ pub func:supply_frame = NIL(Assets->:a, Scene->:s, FrameView->:v, bool:upright, 
         SlotNow:n = v.slots[c.slot];
         pick (c.kind) {
             (SceneKind.Glyphs) { drop supply_glyphs(a, s, c, n, raw moved_seen(seen, n), upright, u); },
-            (SceneKind.Shape) { drop supply_outline(@a.shapes, @a.atlas, s.outlines[c.from...(c.from + c.count)], c.outline, c.even_odd, c.matrix, n, seen, u); },
+            (SceneKind.Shape) { if (c.home < 0i64) { drop supply_outline(@a.shapes, @a.atlas, s.outlines[c.from...(c.from + c.count)], c.outline, c.even_odd, c.matrix, n, seen, u); } else { drop supply_outline(@a.shapes, @a.atlas, s.drawings[c.home].words[c.from...(c.from + c.count)], c.outline, c.even_odd, c.matrix, n, seen, u); } },
             (SceneKind.Quad) { if (upright && (!(raw only_moves(n.m)))) {
                 drop supply_turned_quad(@a.words, @a.shapes, @a.atlas, c, n, seen, u);
                 if (c.border_color != 0u32) { drop supply_turned_border(@a.words, @a.shapes, @a.atlas, c, n, seen, u); }

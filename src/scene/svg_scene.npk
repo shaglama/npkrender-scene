@@ -3,10 +3,11 @@ mod:svg_scene;
 // A drawing that npksvg has compiled, put into a scene at any size and in the colours of any theme.
 use "../contracts/geometry.npk".*;
 use "../contracts/scene.npk".*;
+use "../assets/keys.npk".{key_and};
 use "./gradient_shapes.npk".*;
 use "./outline_words.npk".*;
 use "./scene_builder.npk".*;
-use "../../../npksvg/src/contracts/compiled_ir.npk".{SvgGradientDef, SvgStop, SvgSpread, SvgPaintKind, SvgImage, Section, CMD_MOVE, CMD_LINE, CMD_QUAD, CMD_CLOSE, section_from, svg_gradient, svg_stop, svg_image};
+use "../../../npksvg/src/contracts/compiled_ir.npk".{SvgGradientDef, SvgStop, SvgSpread, SvgPaintKind, SvgImage, Section, CMD_MOVE, CMD_LINE, CMD_QUAD, CMD_CLOSE, section_from, svg_info, svg_gradient, svg_stop, svg_image};
 use "../../../npksvg/src/contracts/svg_types.npk".{SvgError};
 use "../../../npksvg/src/lower/scene_emitter.npk".{SvgRecord, SvgRecordKind, SvgViewport, SvgEmitted, SvgRows, ThemeSlotPalette, SVG_ALL_CAPS, emit_svg, svg_rows};
 
@@ -20,23 +21,46 @@ func:blend_from = Blend(int64:k) pure never fails {
         (13i64) { pass Blend.Saturation; }, (14i64) { pass Blend.Color; }, (15i64) { pass Blend.Luminosity; }, (16i64) { pass Blend.Plus; }, (*) { pass Blend.Over; }
     }
 };
-func:sign_of = int64(uint32:w) pure never fails { pass is (w >= 2147483648u32) : (w => int64) - 4294967296i64 : (w => int64); };
 
-// The words of an outline of npksvg as those of a scene.
-func:take_outline = NIL(SvgPlayer->:p, fixed uint32[]:from) never fails {
-    drop list_clear(@p.words);
+// The words of an outline of npksvg as those of a scene, behind what is in `out`, and the box that its points are in. A drawing may have a hundred thousand of them, and all go this way whenever it is drawn.
+func:take_outline = PixelBox(List<int32>->:out, fixed uint32[]:from) never fails {
+    int32:x0 = 2147483647i32;
+    int32:y0 = 2147483647i32;
+    int32:x1 = -2147483647i32 - 1i32;
+    int32:y1 = -2147483647i32 - 1i32;
     int64:i = 0i64;
     while (i < from.len) decreases (from.len - i) {
         int64:c = from[i] => int64;
-        int64:n = is (c == CMD_QUAD) : 4i64 : (is (c == CMD_CLOSE) : 0i64 : 2i64);
-        if ((c > CMD_CLOSE) || (i + 1i64 + n > from.len)) { pass NIL; }
-        drop list_push(@p.words, is (c == CMD_MOVE) : OUT_MOVE : (is (c == CMD_LINE) : OUT_LINE : (is (c == CMD_QUAD) : OUT_QUAD : OUT_CLOSE)));
-        i = i + 1i64;
-        int64:k = 0i64;
-        while (k < n) decreases (n - k) { drop list_push(@p.words, (raw sign_of(from[i + k])) =>! int32); k = k + 1i64; }
-        i = i + n;
+        if (c == CMD_CLOSE) { drop list_push(out, OUT_CLOSE); i = i + 1i64; continue; }
+        if ((c > CMD_CLOSE) || (i + 3i64 > from.len)) { break; }
+        int32:x = from[i + 1i64] =>! int32;
+        int32:y = from[i + 2i64] =>! int32;
+        x0 = is (x < x0) : x : x0;
+        x1 = is (x > x1) : x : x1;
+        y0 = is (y < y0) : y : y0;
+        y1 = is (y > y1) : y : y1;
+        if (c != CMD_QUAD) {
+            drop list_push(out, is (c == CMD_MOVE) : OUT_MOVE : OUT_LINE);
+            drop list_push(out, x);
+            drop list_push(out, y);
+            i = i + 3i64;
+            continue;
+        }
+        if (i + 5i64 > from.len) { break; }
+        drop list_push(out, OUT_QUAD);
+        drop list_push(out, x);
+        drop list_push(out, y);
+        x = from[i + 3i64] =>! int32;
+        y = from[i + 4i64] =>! int32;
+        x0 = is (x < x0) : x : x0;
+        x1 = is (x > x1) : x : x1;
+        y0 = is (y < y0) : y : y0;
+        y1 = is (y > y1) : y : y1;
+        drop list_push(out, x);
+        drop list_push(out, y);
+        i = i + 5i64;
     }
-    pass NIL;
+    pass is (x0 > x1) : PixelBox{ x0: 0i64, y0: 0i64, x1: 0i64, y1: 0i64 } : PixelBox{ x0: x0 => int64, y0: y0 => int64, x1: x1 => int64, y1: y1 => int64 };
 };
 
 // Between two stops SVG mixes the colours and the opacities each by themselves, and a scene mixes colours that are multiplied by alpha. So where both change there are more stops, close enough that nobody sees a difference.
@@ -133,6 +157,7 @@ pub func:draw_svg_px = bool(SvgPlayer->:p, Scene->:s, fixed uint32[]:asset, SvgV
     if (e.code != SvgError.None) { pass false; }
     Transform:m = AS_IT_IS;
     int64:outlines = raw section_from(asset, Section.Outlines);
+    int64:home = raw home_of(s, raw key_and((raw svg_info(asset)).key, asset.len));
     int64:i = 0i64;
     while (i < e.records) decreases (e.records - i) {
         SvgRecord:q = p.rows.records[i];
@@ -143,12 +168,29 @@ pub func:draw_svg_px = bool(SvgPlayer->:p, Scene->:s, fixed uint32[]:asset, SvgV
                 m = raw good_affine(Transform{ xx: q.scale_x >> 1i64, yx: 0i64, xy: 0i64, yy: q.scale_y >> 1i64, dx: q.shift_x << 10i64, dy: q.shift_y << 10i64 });
             },
             (SvgRecordKind.Path) {
-                if (q.in_scratch) { drop take_outline(p, p.rows.outlines[q.from...(q.from + q.count)]); } else { drop take_outline(p, asset[(outlines + q.from)...(outlines + q.from + q.count)]); }
+                if (raw is_hidden(s)) { continue; }
+                // What it looks like in this size alone is made anew each time. All else is taken from the drawing once
+                if (!q.in_scratch && (q.path >= 0i64) && (q.path < asset.len)) {
+                    int64:k = raw kept_shape(s, home, q.path);
+                    if (k < 0i64) {
+                        int64:first = s.drawings[home].words.count;
+                        PixelBox:b = raw take_outline(@s.drawings[home].words, asset[(outlines + q.from)...(outlines + q.from + q.count)]);
+                        k = raw keep_shape(s, home, q.path, first, b);
+                    }
+                    if (k >= 0i64) {
+                        PixelBox:b = raw kept_bounds(s, home, k, m);
+                        if (raw shows(s, b)) { Paint:t = raw paint_of(p, s, asset, q, m); drop draw_kept_shape_px(s, home, k, b, m, q.even_odd, t); }
+                        continue;
+                    }
+                }
+                drop list_clear(@p.words);
+                discard(is (q.in_scratch) : raw take_outline(@p.words, p.rows.outlines[q.from...(q.from + q.count)]) : raw take_outline(@p.words, asset[(outlines + q.from)...(outlines + q.from + q.count)]));
                 Paint:t = raw paint_of(p, s, asset, q, m);
                 drop draw_shape_px(s, p.words[0i64...p.words.count], m, q.even_odd, t);
             },
             (SvgRecordKind.ClipPath) {
-                drop take_outline(p, asset[(outlines + q.from)...(outlines + q.from + q.count)]);
+                drop list_clear(@p.words);
+                discard(raw take_outline(@p.words, asset[(outlines + q.from)...(outlines + q.from + q.count)]));
                 drop open_shape_clip_px(s, p.words[0i64...p.words.count], m, q.even_odd);
             },
             (SvgRecordKind.ClipRect) {
