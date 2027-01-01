@@ -88,10 +88,17 @@ pub func:same_affine = bool(Transform:a, Transform:b) pure never fails { pass ((
 
 // a b / 2^behind, to the nearest, within what a matrix can have.
 pub func:product = int64(int64:a, int64:b, int64:behind, int64:most) pure never fails {
-    int128:v = (((a => int128) * (b => int128)) + (1i128 << ((behind - 1i64) => int128))) >> (behind => int128);
-    int128:end_of_it = most => int128;
-    if (v > end_of_it) { pass most; }
-    if (v < -end_of_it) { pass -most; }
+    int64:v = raw shifted_product(a, b, behind, 1i64 << (behind - 1i64));
+    pass is (v > most) : most : (is (v < -most) : -most : v);
+};
+// (a b + more) / 2^behind, rounded down, or the nearest number that an int64 has. What a screen has to do with is multiplied in two parts, for a product of 128 bits costs as much as forty of these
+pub func:shifted_product = int64(int64:a, int64:b, int64:behind, int64:more) pure never fails {
+    if ((a <= 1099511627776i64) && (a >= -1099511627776i64) && (b <= 1099511627776i64) && (b >= -1099511627776i64) && (behind >= 20i64)) {
+        pass (((a * (b >> 20i64)) + (((a * (b & 1048575i64)) + more) >> 20i64)) >> (behind - 20i64));
+    }
+    int128:v = (((a => int128) * (b => int128)) + (more => int128)) >> (behind => int128);
+    if (v > 9223372036854775807i128) { pass 9223372036854775807i64; }
+    if (v < -9223372036854775807i128) { pass -9223372036854775807i64; }
     pass (v =>! int64);
 };
 pub fixed int64:MOST_MOVE = 17179869184i64;         // 262,144 pixels with 16 fractional bits

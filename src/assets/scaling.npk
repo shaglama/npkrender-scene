@@ -120,7 +120,7 @@ pub func:turn_part = bool(fixed uint8[]:source, int64:source_w, int64:source_h, 
     }
     pass true;
 };
-func:times_q32 = int64(int64:a, int64:b) pure never fails { pass ((((a => int128) * (b => int128)) >> 32i128) =>! int64); };
+func:times_q32 = int64(int64:a, int64:b) pure never fails { pass (raw shifted_product(a, b, 32i64, 0i64)); };
 func:pixel_at = uint64(fixed uint8[]:source, int64:source_w, int64:size, PixelBox:taken, bool:held, int64:x, int64:y) never fails {
     int64:i = raw between(x, taken.x0, taken.x1 - 1i64);
     int64:j = raw between(y, taken.y0, taken.y1 - 1i64);

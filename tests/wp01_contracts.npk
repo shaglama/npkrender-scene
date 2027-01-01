@@ -44,6 +44,9 @@ func:run = NIL(string:path) never fails {
                 }
             },
             (5i64) { while (p + 8i64 <= c.to) decreases (c.to - p) { SineCosine:s = raw sine_cosine(raw get64(b, p)); drop put64(@o, s.sine); drop put64(@o, s.cosine); p = p + 8i64; } },
+            (7i64) {                // a, b, how many bits behind, and what is added: the product
+                while (p + 32i64 <= c.to) decreases (c.to - p) { drop put64(@o, raw shifted_product(raw get64(b, p), raw get64(b, p + 8i64), raw get64(b, p + 16i64), raw get64(b, p + 24i64))); p = p + 32i64; }
+            },
             (*) {                   // a table: pairs of a key and what lies there, or -1 to ask for it. A page is emptied by the key -1
                 SpotTable:t = raw spot_table(16i64);
                 Atlas:a = raw new_atlas(512i64, 8388608i64);

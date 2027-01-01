@@ -37,6 +37,13 @@ for scale, a in zip(scales, ask([(1, s, places) for s in scales])):
         q = clamp(p, FAR)
         assert edge == near(q * scale, 7680) and q6 == (near(q * scale, 120) if q >= 0 else -near(-q * scale, 120)), (scale, p, edge, q6)
 
+# --- Products: whether they are made in two parts or in 128 bits
+edges = [s * (2**k + d) for k in (19, 20, 21, 31, 32, 39, 40, 41, 62) for d in (-1, 0, 1) for s in (1, -1)] + list(LONG)
+factor = lambda: rng.choice(edges) if rng.random() < 0.3 else rng.randrange(-2**63, 2**63) >> rng.randrange(64)
+products = [(factor(), factor(), behind, rng.choice((0, 1 << behind - 1, rng.randrange(1 << behind)))) for behind in (rng.randrange(1, 63) for _ in range(40000))]
+[got] = ask([(7, [v for p in products for v in p])])
+assert got == tuple(clamp(a * b + more >> behind, 2**63 - 1) for a, b, behind, more in products)
+
 # --- Matrices
 number = lambda most: rng.choice((0, most, -most, rng.randrange(-most, most + 1), rng.randrange(-4 * ONE, 4 * ONE) if most > 4 * ONE else 1, rng.randrange(-most, most + 1) >> rng.randrange(40)))
 affine = lambda: (*(number(FACTOR) if rng.random() < 0.2 else rng.randrange(-3 * ONE, 3 * ONE) for _ in range(4)), *(number(MOVE) for _ in range(2)))
@@ -112,4 +119,4 @@ for _ in range(60):
 program.run()
 program.no_floats()
 program.prove("proof_numbers", "proof_outlines", "proof_scaling", domains="interval")
-print(f"WP-01 PASS: {len(scales) * len(places):,} places at {len(scales)} scales, {exact:,} numbers of matrices, {found:,} ways back and {len(turns):,} turns are what they should be, and a table answers {asked:,} questions like a dictionary")
+print(f"WP-01 PASS: {len(scales) * len(places):,} places at {len(scales)} scales, {len(products):,} products, {exact:,} numbers of matrices, {found:,} ways back and {len(turns):,} turns are what they should be, and a table answers {asked:,} questions like a dictionary")

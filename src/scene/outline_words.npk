@@ -39,6 +39,8 @@ pub func:outline_bounds = PixelBox(fixed int32[]:o, Transform:m) never fails {
     int64:x1 = 0i64;
     int64:y1 = 0i64;
     bool:begun = false;
+    // Where nothing turns, the corners of what the points are in go where the corners of the result are
+    bool:straight = (m.xy == 0i64) && (m.yx == 0i64);
     int64:i = 0i64;
     while (i < o.len) decreases (o.len - i) {
         int64:n = raw points_after(o[i]);
@@ -46,15 +48,22 @@ pub func:outline_bounds = PixelBox(fixed int32[]:o, Transform:m) never fails {
         if ((n < 0i64) || (i + n > o.len)) { pass NOWHERE; }
         int64:k = 0i64;
         while (k < n) decreases (n - k) {
-            PointQ6:p = raw affine_point(m, o[i + k] => int64, o[i + k + 1i64] => int64, 0i64);
+            PointQ6:p = PointQ6{ x: o[i + k] => int64, y: o[i + k + 1i64] => int64 };
+            if (!straight) { p = raw affine_point(m, p.x, p.y, 0i64); }
             if (!begun) { x0 = p.x; x1 = p.x; y0 = p.y; y1 = p.y; begun = true; }
-            x0 = raw lower_of(x0, p.x);
-            y0 = raw lower_of(y0, p.y);
-            x1 = raw higher_of(x1, p.x);
-            y1 = raw higher_of(y1, p.y);
+            if (p.x < x0) { x0 = p.x; } else if (p.x > x1) { x1 = p.x; }
+            if (p.y < y0) { y0 = p.y; } else if (p.y > y1) { y1 = p.y; }
             k = k + 2i64;
         }
         i = i + n;
+    }
+    if (straight && begun) {
+        PointQ6:a = raw affine_point(m, x0, y0, 0i64);
+        PointQ6:b = raw affine_point(m, x1, y1, 0i64);
+        x0 = raw lower_of(a.x, b.x);
+        y0 = raw lower_of(a.y, b.y);
+        x1 = raw higher_of(a.x, b.x);
+        y1 = raw higher_of(a.y, b.y);
     }
     pass (raw pixels_around(BoxQ6{ x0: x0, y0: y0, x1: x1, y1: y1 }));
 };
