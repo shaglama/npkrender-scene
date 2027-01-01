@@ -45,15 +45,20 @@ def begin(gpu: bool, limit: int = 0) -> Script:
 
 assert len(FONTS[0].order) > 4000
 for gpu in False, True:
-    s = begin(gpu)
-    s.surface(W, 1700)
-    s.scene(window(0, 4000, h=1700))
-    s.draw()
-    k = window(0, 6000, h=1700, size=15)            # every glyph, and 2,000 again at another quarter of a pixel
-    s.scene(k)
-    d, p = s.draw(), s.pixels(W, 1700)
-    a = s.play(program)
-    assert a[d].by == ("Gpu" if gpu else "Processor") and a[d].made > 3000, a[d]
+    for attempt in range(4):
+        s = begin(gpu)
+        s.surface(W, 1700)
+        s.scene(window(0, 4000, h=1700))
+        s.draw()
+        k = window(0, 6000, h=1700, size=15)        # every glyph, and 2,000 again at another quarter of a pixel
+        s.scene(k)
+        d, p, how = s.draw(), s.pixels(W, 1700), s.state()
+        a = s.play(program)
+        if not gpu or a[d].by == "Gpu":
+            break
+        # A GPU made of software can take too long for so much on a machine that others use as well, and then the processor draws it. Anything else is wrong
+        assert a[how][3] == 0 and a[how][4] <= 0, a[how]
+    assert a[d].by == ("Gpu" if gpu else "Processor") and a[d].made > 3000, (a[d], a[how])
     # The same lines in a program that has only these to draw
     lines = (6000 + W // 20 - 2) // (W // 20 - 1)
     for part in range(0, lines, 41):
