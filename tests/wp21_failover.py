@@ -5,6 +5,7 @@
 - The first frame is drawn by the processor without waiting; the GPU is begun in between, a step at a time, and has the same picture then.
 - When the driver dies, before a frame or in the middle of one, or answers no more, the same call shows the whole frame, drawn by the processor, pictures and all. The GPU is begun again some time later; after three
   losses it isn't.
+- Who is patient, as a test on a busy machine, gives the driver more time before it counts as lost.
 - 200 frames whose driver is killed or stopped at any moment are all shown, and all right.
 """
 
@@ -106,6 +107,17 @@ for sign in signal.SIGKILL, signal.SIGSEGV, signal.SIGSTOP:
         assert a[state][0] == ("Off" if n in (0,) or n >= 9 else "Waiting" if n in (3, 6) else "Ready") and a[state][1:4] == (losses, losses, 0), (sign, n, a[state])
         if n in (3, 6):
             assert a[soon][0] == "Waiting"
+# --- Who is patient waits longer for it, and has the same frame in the end
+s = begin()
+s.surface(W, H)
+s.gpu(DRIVER, ENVIRONMENT, patience=3)
+s.kill(signal.SIGSTOP)
+k = scene(1)
+s.scene(k)
+d, p, began = s.draw(), s.pixels(W, H), time.monotonic()
+a = s.play(program)
+assert time.monotonic() - began > 3 * 2 and a[d].became == "Shown" and a[d].by == "Processor", a[d]
+same(a[p], k, "patient")
 print("without a GPU nothing is missing; one that dies or stops is replaced in the same frame, and begun again twice")
 
 

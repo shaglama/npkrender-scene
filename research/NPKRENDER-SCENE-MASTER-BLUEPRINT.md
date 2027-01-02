@@ -218,7 +218,7 @@ npkrender-scene/
 | **`PORT-RGUI-04`** | `src/scene/frame_view.npk`, `src/scene/scene_changes.npk` | `look_at`, `next_change`, `find_changes`, `keep_past` | `PORT-RGUI-08`, `PORT-RGUI-09` |
 | **`PORT-RGUI-05`** | `src/assets/assets.npk`, `src/assets/atlas.npk`, `src/assets/pictures.npk` | `Assets`, `AssetLimits`, `supply_frame`, `atlas_place`, `atlas_has`, `read_picture`, `add_picture`, `change_picture`, `drop_picture` | `PORT-RGUI-08..11`, `npkgui` |
 | **`PORT-RGUI-06`** | `src/glyph/glyph_cache.npk`, `src/glyph/color_glyph.npk`, `src/glyph/slug_packer.npk`, `src/assets/ink.npk` | `find_glyph`, `find_turned_glyph`, `find_turned_colours`, `draw_color_glyph`, `pack_slug`, `ink_outline`, `ink_cover`, `ink_stripes` | `PORT-RGUI-05` |
-| **`PORT-RGUI-07`** | `src/contracts/renderer_types.npk`, `src/api/scene_renderer.npk` | `RendererPolicy`, `RendererKind`, `GpuSetup`, `GpuState` | `npkgui`, `npktest-ui` |
+| **`PORT-RGUI-07`** | `src/contracts/renderer_types.npk`, `src/api/scene_renderer.npk` | `RendererPolicy`, `RendererKind`, `GpuSetup` (also how many times longer than usual the driver may take before it counts as lost), `GpuState` | `npkgui`, `npktest-ui` |
 | **`PORT-RGUI-08`** | `src/adapters/gpu_backend.npk`, `src/adapters/gpu_lowering.npk` | `GpuBackend`, `gpu_start`, `gpu_step`, `gpu_draw`, `sort_for_gpu`, `write_for_gpu` | `PORT-RGUI-10` |
 | **`PORT-RGUI-09`** | `src/adapters/fb_backend.npk`, `src/adapters/fb_lowering.npk` | `FbBackend`, `fb_attach`, `fb_draw`, `fb_hand_over`, `lower_to_fb` | `PORT-RGUI-10` |
 | **`PORT-RGUI-10`** | `src/api/scene_renderer.npk` | `draw_scene`, `work_ahead` | `npkgui` |

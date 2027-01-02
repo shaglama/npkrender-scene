@@ -10,7 +10,7 @@ use "../contracts/scene.npk".*;
 use "../adapters/fb_backend.npk".*;
 use "../adapters/gpu_backend.npk" as g;
 use "../adapters/gpu_backend.npk".{GpuBackend, GpuPlace, gpu_backend, gpu_start, gpu_step, gpu_stop, gpu_attach, gpu_detach, gpu_has, gpu_is_gone, gpu_forget, gpu_draw, gpu_read, gpu_read_back, gpu_compile_next, gpu_blurs, gpu_shown, gpu_released, gpu_image, gpu_seed};
-use "../../../npkrender-gpu/src/api/gpu_renderer.npk".{GpuInitDesc, gpu_init_desc};
+use "../../../npkrender-gpu/src/api/gpu_renderer.npk".{GpuInitDesc, GpuDeadlines, gpu_init_desc};
 // No call here fails with one of these, but the compiler wants every program's failsafe to name what it finds below
 pub use "../../../npkrender-gpu/src/api/gpu_renderer.npk".{EGpuUnsupported, EGpuLost, EGpuRefused, EGpuOutOfMemory, EVkUnsupported, EVkDeviceLost, EVkOutOfMemory, EVkFailed, EVkContextLost, EVkBadUse,
     EVkBadPipeline, EDriverSpawn, EDriverFault, EDriverDeadline, EDriverProtocol, EDriverError, EBridgePoisoned, ERingFull, EShmCreate, EShmSeal, EShmMap};
@@ -46,8 +46,14 @@ pub struct:GpuSetup = {
     string:env;                     // lines NAME=value for that program, or "" for those of this one that matter to it
     int64:display_dev;              // the number of the device that shows the pictures, or 0
     int64:x_visual;                 // of the windows of an X server, or 0
+    int64:patience;                 // how many times longer than usual an answer may take, before the driver counts as lost: 1 where somebody waits for it, and more in a test on a busy machine
 };
-pub func:gpu_setup = GpuSetup(string:driver_path) never fails { pass GpuSetup{ driver_path: string_concat(driver_path, ""), cache_dir: "", env: "", display_dev: 0i64, x_visual: 0i64 }; };
+pub func:gpu_setup = GpuSetup(string:driver_path) never fails { pass GpuSetup{ driver_path: string_concat(driver_path, ""), cache_dir: "", env: "", display_dev: 0i64, x_visual: 0i64, patience: 1i64 }; };
+
+func:longer = GpuDeadlines(GpuDeadlines:d, int64:times) pure never fails {
+    int64:n = is (times < 1i64) : 1i64 : (is (times > 1000i64) : 1000i64 : times);
+    pass GpuDeadlines{ start_ms: d.start_ms * n, device_ms: d.device_ms * n, pipeline_ms: d.pipeline_ms * n, call_ms: d.call_ms * n, wait_ms: d.wait_ms * n };
+};
 
 pub struct:SceneRenderer = {
     Assets:assets;
@@ -124,6 +130,7 @@ pub async func:work_ahead = bool(SceneRenderer->:r, int64:now_ns) {
         d.env = string_concat(r.setup.env, "");
         d.display_dev = r.setup.display_dev;
         d.x11_visual = r.setup.x_visual;
+        d.deadlines = raw longer(d.deadlines, r.setup.patience);
         d.restart_seed = r.seed;
         Result<NIL>:e = await gpu_start(@r.gpu, @d);
         if (e.is_error) {

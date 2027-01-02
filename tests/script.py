@@ -42,11 +42,11 @@ class Script:
 
     number = staticmethod(lambda b: struct.unpack("<q", b)[0])
 
-    def gpu(self, driver: Path, environment: str, automatic: bool = False) -> int:
-        """Begins the GPU, until it is ready or can't be. How it is then, and how many steps that took"""
+    def gpu(self, driver: Path, environment: str, automatic: bool = False, patience: int = 1) -> int:
+        """Begins the GPU, until it is ready or can't be. How it is then, and how many steps that took. Its driver may take `patience` times as long as usual"""
         cache = suite.CACHE / "compiled"
         cache.mkdir(parents=True, exist_ok=True)
-        return self.call(29, automatic, data=f"{driver}\0{environment}\0{cache}".encode(), read=lambda b: (STATES[struct.unpack_from("<q", b)[0]], struct.unpack_from("<q", b, 8)[0]))
+        return self.call(29, automatic | patience << 1, data=f"{driver}\0{environment}\0{cache}".encode(), read=lambda b: (STATES[struct.unpack_from("<q", b)[0]], struct.unpack_from("<q", b, 8)[0]))
 
     def pause(self, until: float) -> int:
         """Whatever can be done ahead is done. How the GPU is then, and how many steps that took"""

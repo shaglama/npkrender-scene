@@ -225,8 +225,11 @@ async func:play = NIL(World->:w, int64:what, fixed uint8[]:b, At:a) {
                 if (over) { fixed uint8[]:part = b[from...i]; s[k] = string_from_bytes(part.ptr, part.len); k = k + 1i64; from = i + 1i64; }
                 i = i + 1i64;
             }
-            w.r.policy = is ((raw n64(b, a, 0i64)) == 0i64) : RendererPolicy.OnlyGpu : RendererPolicy.Automatic;
+            // Whether the best of both is taken, and how patient it is, in one number
+            int64:how = raw n64(b, a, 0i64);
+            w.r.policy = is ((how & 1i64) == 0i64) : RendererPolicy.OnlyGpu : RendererPolicy.Automatic;
             GpuSetup:g = raw gpu_setup(s[0i64]);
+            g.patience = how >> 1i64;
             g.env = string_concat(s[1i64], "");
             g.cache_dir = string_concat(s[2i64], "");
             g.x_visual = w.visual;
